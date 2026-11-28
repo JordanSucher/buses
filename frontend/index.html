@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Bus Tracker</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
+    <script src="./js/leaflet.rotatedMarker.js"></script>
+    <style>
+	body {
+	    font-family: monospace;
+	}
+	#map { 
+            position:absolute;
+            top: 0;
+            left: 0;
+            height: 100vh; 
+            width: 100%; 
+            margin: 0;
+            padding: 0;
+        }
+	.leaflet-control-zoom a {
+	    user-select: none;         /* Prevent text selection */
+	    -webkit-user-select: none; /* Safari */
+	    -moz-user-select: none;    /* Firefox */
+	    -ms-user-select: none;     /* Edge */
+
+	    outline: none;             /* Remove focus outline */
+	    box-shadow: none;          /* Remove box-shadow highlight */
+	}
+	.location-button {
+            cursor: pointer;
+       	    position: absolute;
+	    bottom: 10px;
+	    left: 10px;
+	    z-index: 1000; 
+	    background: white;
+            color: #333;
+	    font-size: 14px;
+	    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+            transition: background 0.2s; 
+	    padding: 4px 4px;
+	    border-color: transparent;
+            border-radius: 5px;
+	}
+	.location-button:hover {
+	    background: #f2f2f2;
+	}
+
+	.stats-button {
+	    position: absolute;
+	    top: 15px;
+	    right: 15px;
+	    z-index: 1000; /* Ensures it's above the map */
+	    background: white;
+	    color: #333;
+	    padding: 10px 15px;
+	    border-radius: 5px;
+	    text-decoration: none;
+	    font-weight: bold;
+	    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+	    transition: background 0.2s;
+	    cursor: pointer;
+	}
+
+	.grafana-button {
+	    position: absolute;
+	    top: 60px;
+	    right: 15px;
+	    z-index: 1000; /* Ensures it's above the map */
+	    background: white;
+	    color: #333;
+	    padding: 10px 15px;
+	    border-radius: 5px;
+	    text-decoration: none;
+	    font-weight: bold;
+	    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+	    transition: background 0.2s;
+	    cursor: pointer;
+	} 
+	.grafana-button:hover{
+	    background: #f2f2f2;
+	}
+	.stats-button:hover{
+	    background: #f2f2f2;
+	}
+
+
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <a href="/stats" class="stats-button" target="_blank">Bus Stats</a>
+    <a href="/grafana" class="grafana-button" target="_blank">App Stats</a>
+    <button class="location-button" onclick="locateUser()">📍</button>
+
+    <script>
+        
+
+        var busIcon = L.icon({
+            iconUrl: 'assets/bus-solid.svg',  // Path to your bus icon
+            iconSize: [30, 30],   // Size of the icon [width, height]
+            iconAnchor: [15, 15], // Center the icon on the bus position
+            popupAnchor: [0, -10] // Adjust popup position
+        });
+
+        // Initialize the map centered around NYC
+        var map = L.map('map', {
+            center: [40.6828, -73.9660], // NYC coordinates
+            zoom: 13,
+            crs: L.CRS.EPSG3857 // Explicitly set the CRS to Web Mercator
+        });
+
+	var locMarker = L.circleMarker([], {
+            radius: 6,
+            fillColor: "#2A93EE",
+            color: "#fff",
+            weight: 2,
+            opacity: 1,
+            fillOpacity: 1
+        })
+
+
+	function handleLocationSuccess(position) {
+	    const lat = position.coords.latitude;
+	    const lng = position.coords.longitude;
+	    
+	    // Define NYC bounds (approximate)
+	    const nycBounds = {
+		north: 40.9176,   // Bronx northern edge
+		south: 40.4774,   // Staten Island southern edge  
+		east: -73.7004,   // Queens eastern edge
+		west: -74.2591    // Staten Island western edge
+	    };
+	    
+	    // Check if user is within NYC bounds
+	    const isInNYC = lat >= nycBounds.south && 
+			    lat <= nycBounds.north && 
+			    lng >= nycBounds.west && 
+			    lng <= nycBounds.east;
+	    
+	    if (isInNYC) {
+		// User is in NYC, use their actual location
+		map.setView([lat, lng], 15);
+		locMarker.setLatLng([lat, lng]).addTo(map);
+	    } else {
+		// User is outside NYC, fall back to default NYC location
+		console.log("User location outside NYC, using default location");
+		map.setView([40.6828, -73.9660], 13);
+		// Optionally don't show the location marker since it's not their actual location
+		// Or show it at the default location:
+		// locMarker.setLatLng([40.6828, -73.9660]).addTo(map);
+	    }
+	}
+	 
+
+	function handleLocationError(error) {
+	    console.log("Location error:", error.message);
+	    // Fall back to NYC
+	    map.setView([40.6828, -73.9660], 13);
+	    
+	    // Optionally show error to user based on specific error
+	    switch(error.code) {
+		case error.PERMISSION_DENIED:
+		    console.log("User denied location permission");
+		    break;
+		case error.POSITION_UNAVAILABLE:
+		    console.log("Location unavailable");
+		    break;
+		case error.TIMEOUT:
+		    console.log("Location request timed out");
+		    break;
+	    }
+	}
+
+	function locateUser() {
+            navigator.geolocation.getCurrentPosition(
+                handleLocationSuccess,
+                handleLocationError,
+                {
+                enableHighAccuracy: true,  // Request best possible location
+                timeout: 5000,             // Wait up to 5 seconds
+                maximumAge: 0              // Don't use cached position
+                }
+            );
+        }
+
+        locateUser();
+
+
+        L.tileLayer('https://api.mapbox.com/styles/v1/jsucher/clviopqwy03a301phb7jb8t4x/tiles/{z}/{x}/{y}?access_token=YOUR_MAPBOX_PUBLIC_TOKEN', {
+            tileSize: 512,
+            zoomOffset: -1,
+            maxZoom: 16,
+            minZoom: 12,
+        }).addTo(map);
+
+        var isTabActive = true;
+        document.addEventListener("visibilitychange", () => {
+            isTabActive = !document.hidden;
+        });
+
+
+	function processUpdate(bus) {
+            var timestamp = bus.timestamp || Date.now()
+            var busId = bus.id;
+            //drop updates if older than last known
+            if (busTimestamps[busId] && timestamp < busTimestamps[busId]) {
+                console.warn(`🚨 Ignoring old update for bus ${busId}`);
+                return;
+            }
+
+            busTimestamps[busId] = timestamp
+
+            var busColor = `#${routeColors[bus.route]}`;
+            var busLatLng = L.latLng(bus.latitude, bus.longitude)
+
+            // If bus marker exists, update its position
+            if (busMarkers[busId]) {
+                    if (isTabActive) {
+                        animateMarker(busMarkers[busId], busLatLng);
+                    } else {
+                        busMarkers[busId].setLatLng(busLatLng);
+                    }
+            } else {
+                busMarkers[busId] = createBusMarker(busLatLng, busColor, bus.route)
+            }
+        }
+
+
+        function animateMarker(marker, newLatLng) {
+            if (marker.isAnimating) {
+                console.warn(`⏳ Skipping animation for bus already moving.`);
+                return;
+            }
+            var duration = 1500;  // Time to move (2 second)
+            var frames = 45;  // Animation frames
+            var delay = duration / frames;  // Delay per frame
+
+            rotateBus(marker, newLatLng)
+
+            var startLatLng = marker.getLatLng();
+            var deltaLat = (newLatLng.lat - startLatLng.lat) / frames;
+            var deltaLng = (newLatLng.lng - startLatLng.lng) / frames;
+
+            let frame = 0;
+            function step() {
+                if (frame < frames) {
+                    marker.setLatLng([startLatLng.lat + deltaLat * frame, startLatLng.lng + deltaLng * frame]);
+                    frame++;
+                    setTimeout(step, delay);
+                } else {
+                    marker.setLatLng(newLatLng);
+                }
+            }
+            step();
+        }
+
+        let routeColors
+
+        async function fetchRouteColors() {
+            const response = await fetch("https://" + window.location.hostname + ':8000/data/routeColors.json');
+            // const response = await fetch("http://" + "localhost" + ':8000/data/routeColors.json');
+
+            routeColors = await response.json();
+        }
+
+        fetchRouteColors();
+
+        function createBusMarker(latlng, color, busId) {
+            var busIcon = L.divIcon({
+                className: "bus-icon",
+                html: `<div style="
+                    position: relative;
+                    width: 8px; 
+                    height: 16px;
+                    background: ${color};
+                    border-left: 1px solid black;
+                    border-right: 1px solid black;
+                    border-bottom: 1px solid black;
+                    border-radius: 2px;
+                ">
+                    <!-- Triangle front -->
+                    <div style="
+                        position: absolute;
+                        top: -4px; /* Move below the rectangle */
+                        left: 50%;
+                        transform: translateX(-50%);
+                        width: 0;
+                        height: 0;
+                        border-left: 4px solid transparent;
+                        border-right: 4px solid transparent;
+                        border-bottom: 4px solid black; /* Same color as bus */
+                        
+                    "></div>
+                </div>`,
+                iconSize: [8, 20],  // Adjusted for the triangle
+                iconAnchor: [4, 10] // Keep it centered
+            });            
+            var marker = L.marker(latlng, { icon: busIcon });
+            marker.bindPopup(`<b>Bus Route:</b> ${busId}`).addTo(map);
+            return marker
+        }
+
+        function getBearing(latlng1, latlng2) {
+            var lat1 = latlng1.lat * Math.PI / 180;
+            var lat2 = latlng2.lat * Math.PI / 180;
+            var deltaLng = (latlng2.lng - latlng1.lng) * Math.PI / 180;
+            
+            var y = Math.sin(deltaLng) * Math.cos(lat2);
+            var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(deltaLng);
+            var bearing = Math.atan2(y, x) * 180 / Math.PI;
+            
+            return (bearing + 360) % 360;  // Normalize
+        }
+
+        function rotateBus(marker, nextLatLng) {
+            if (!marker) return;
+            var currentLatLng = marker.getLatLng();
+            var bearing = getBearing(currentLatLng, nextLatLng);
+
+            // Apply rotation to the divIcon
+            marker.setRotationOrigin("center center");
+            if (!bearing == 0) {
+                // console.log("rotating from", currentLatLng, "to", nextLatLng, "bearing", bearing);
+                marker.setRotationAngle(bearing);
+            } 
+        }
+
+
+        var busMarkers = {};  // Store bus markers
+        var busTimestamps = {};
+
+        // Connect to WebSocket
+        // var ws = new WebSocket("wss://" + "localhost" + ":8001/ws");
+        var ws = new WebSocket("wss://" + window.location.hostname + ":8001/ws");
+
+        ws.onmessage = function(event) {
+         //   console.log("Received message:", event.data);
+            var bus = JSON.parse(event.data);
+	    processUpdate(bus);
+        };
+    </script>
+</body>
+</html>

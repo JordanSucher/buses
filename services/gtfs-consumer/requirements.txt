@@ -1,0 +1,11 @@
+certifi==2025.1.31
+charset-normalizer==3.4.1
+gtfs-realtime-bindings==1.0.0
+idna==3.10
+kafka-python-ng==2.2.3
+protobuf==5.29.3
+python-dotenv==1.0.1
+requests==2.32.3
+setuptools==75.8.0
+urllib3==2.3.0
+prometheus-client==0.21.1

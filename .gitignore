@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Environment variables
+.env
+.env.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Docker
+.docker/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+#certs
+frontend/ssl/*.key
+frontend/ssl/*.crt
+
+
+# Runtime data (lives on the server, not in git)
+db-data/
+grafana-data/
+prometheus-data/
+analytics-static/
+gtfs-routes/
+data/data/shapes.json
+
+# Certs / keys (whole folder)
+frontend/ssl/
+
+# Local backups and OS junk
+*.bak-*
+.DS_Store

@@ -1,0 +1,265 @@
+x-logging: &default-logging
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "250m"
+      max-file: "3"
+
+services:
+  kafka:
+    restart: always
+    build: ./kafka-custom
+    expose:
+      - "9092"
+    environment:
+      - KAFKA_CFG_NODE_ID=1
+      - KAFKA_CFG_PROCESS_ROLES=controller,broker
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE=true
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://kafka:9092,CONTROLLER://kafka:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_CFG_LOG_RETENTION_MS=7200000
+      - KAFKA_JMX_PORT=9999
+      - KAFKA_JMX_HOSTNAME=localhost
+      - KAFKA_OPTS=-javaagent:/opt/bitnami/kafka/lib/jmx_prometheus_javaagent-0.17.0.jar=9404:/jmx_exporter/kafka.yml
+    volumes:
+      - ./jmx_exporter:/jmx_exporter
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    restart: unless-stopped
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+      - filtering.groovy.enabled=true
+    depends_on:
+      - kafka
+
+  gtfs-consumer:
+    build: ./services/gtfs-consumer
+    restart: unless-stopped
+    <<: *default-logging
+    depends_on:
+      - kafka
+    env_file:
+      - ./services/gtfs-consumer/.env  # <--- Ensure this path is correct
+    volumes:
+      - ./services/gtfs-consumer:/app
+    working_dir: /app
+    command: ["python", "src/gtfs_consumer.py"]
+    expose:
+      - "8003"
+
+  websocket-server:
+    restart: always
+    build: ./services/stream-processor
+    <<: *default-logging
+    depends_on:
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - SSL_CERT_FILE=/etc/ssl/certs/nginx.crt  # Share cert with frontend
+      - SSL_KEY_FILE=/etc/ssl/certs/nginx.key
+    ports:
+      - "8001:8001"
+    expose:
+      - "9101"
+    volumes:
+      - ./services/stream-processor:/app
+      - ./frontend/ssl:/etc/ssl/certs  # Mount the same SSL certs
+    working_dir: /app
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "80:80"  # Maps container’s port 80 to server’s port 80
+      - "443:443"
+    restart: always
+    volumes:
+      - ./frontend/ssl:/etc/ssl/certs
+
+  analytics-api:
+    build: ./services/analytics-api
+    ports:
+      - "8002:8000"
+    environment:
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+      - SSL_CERT_FILE=/etc/ssl/certs/nginx.crt  # Share cert with frontend
+      - SSL_KEY_FILE=/etc/ssl/certs/nginx.key
+    depends_on:
+      - db
+    networks:
+      - db
+      - default
+    volumes:
+      - ./frontend/ssl:/etc/ssl/certs  # Mount the same SSL certs
+
+
+  data-server:
+    build: ./data
+    ports:
+      - "8000:443"  # Map container’s port 80 to host port 8000
+    restart: always
+    environment:
+      - SSL_CERT_FILE=/etc/ssl/certs/nginx.crt  # Share cert with frontend
+      - SSL_KEY_FILE=/etc/ssl/certs/nginx.key
+    volumes:
+      - ./frontend/ssl:/etc/ssl/certs  # Mount the same SSL certs
+
+
+  flink-jobmanager:
+    build: ./flink-custom
+    restart: unless-stopped
+    hostname: jobmanager
+    command: jobmanager
+    ports:
+      - "127.0.0.1:8081:8081"  # Flink Web UI
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=jobmanager
+      - |
+        FLINK_PROPERTIES=
+        metrics.reporters: prom
+        metrics.reporter.prom.jobName: flink
+        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+        metrics.reporter.prom.port: 9249
+        metrics.reporter.prom.interval: 10 SECONDS
+
+    volumes:
+      - ./analytics-static:/opt/flink/static-data
+
+  flink-taskmanager:
+    build: ./flink-custom
+    restart: unless-stopped
+    networks:
+      - db
+      - default
+    depends_on:
+      - flink-jobmanager
+    command: taskmanager
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=jobmanager
+      - |
+        FLINK_PROPERTIES=
+        taskmanager.memory.process.size: 4500m
+        taskmanager.memory.task.heap.size: 2g
+        taskmanager.memory.managed.size: 1g
+        taskmanager.numberOfTaskSlots: 3
+        metrics.reporters: prom 
+        metrics.reporter.prom.jobName: flink
+        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+        metrics.reporter.prom.port: 9250
+        metrics.reporter.prom.interval: 10 SECONDS
+    volumes:
+      - ./analytics-static:/opt/flink/static-data
+
+  flink-gtfs-processor:
+    build: ./services/real-time-analytics-flink
+    depends_on:
+      - flink-jobmanager
+      - kafka
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - INPUT_TOPIC=raw.transit.vehicle_positions
+      - OUTPUT_TOPIC=processed.gtfs.metrics
+      - FLINK_MASTER=flink-jobmanager:8081
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    volumes:
+      - ./services/real-time-analytics-flink:/opt/flink_job
+      - ./analytics-static:/opt/flink/static-data
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./prometheus-data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./grafana-data:/var/lib/grafana
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_NAME=Viewer
+      - GF_DATABASE_TYPE=postgres
+      - GF_DATABASE_HOST=db
+      - GF_DATABASE_NAME=grafana
+      - GF_DATABASE_USER=grafana_user
+      - GF_DATABASE_PASSWORD=${GRAFANA_DB_PASSWORD}
+      - GF_SERVER_ROOT_URL=https://buses.jordansucher.com/grafana/
+      - GF_SERVER_SERVE_FROM_SUB_PATH=true
+    depends_on:
+      - db
+    restart: unless-stopped
+    networks:
+      - db
+      - default
+
+  metabase:
+    image: metabase/metabase:latest
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_DBNAME: metabase
+      MB_DB_PORT: 5432
+      MB_DB_USER: metabase_user
+      MB_DB_PASS: ${METABASE_DB_PASSWORD}
+      MB_DB_HOST: db
+    depends_on:
+      - db
+    restart: unless-stopped
+    networks:
+      - db
+      - default
+
+  db:
+    networks:
+      - db
+    image: postgres:17
+    expose:
+      - "5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=postgres
+    volumes:
+      - ./db-data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    restart: always
+    network_mode: "host"  # Allows it to collect host-level metrics
+    expose:
+      - "9100"
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+    restart: always
+    ports:
+      - "127.0.0.1:8082:8080"  # Expose metrics on port 8082
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+
+networks:
+  db:
+    driver: bridge
+    internal: true
+  default:
+    driver: bridge
