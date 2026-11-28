@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css"/>
     <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
     <script src="./js/leaflet.rotatedMarker.js"></script>
+    <link rel="preconnect" href="https://api.mapbox.com" crossorigin/>
     <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css"/>
     <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js"></script>
     <script src="https://unpkg.com/mapbox-gl-leaflet@0.0.16/leaflet-mapbox-gl.js"></script>
@@ -195,10 +196,25 @@
         // Basemap rendered in the browser with Mapbox GL JS (same engine as Studio).
         // Mapbox's server-side raster tiles drop the custom bus-routes layer from
         // this Standard-based style, so raster L.tileLayer tiles show no routes.
-        L.mapboxGL({
-            accessToken: 'YOUR_MAPBOX_PUBLIC_TOKEN',
-            style: 'mapbox://styles/jsucher/clviopqwy03a301phb7jb8t4x'
-        }).addTo(map);
+        var MAPBOX_TOKEN = 'YOUR_MAPBOX_PUBLIC_TOKEN';
+        var STYLE_URL = 'https://api.mapbox.com/styles/v1/jsucher/clviopqwy03a301phb7jb8t4x?access_token=' + MAPBOX_TOKEN;
+
+        // Load the style JSON ourselves and drop two things a flat 2D map doesn't use:
+        //  - the Mapbox Standard basemap import: our own layers draw land, water, roads
+        //    and buildings, and Standard's labels/3D are switched off, so it renders
+        //    nothing visible but took the map from ~1s to 2-4s to finish drawing.
+        //  - 3D terrain (Mapbox DEM): extra tile downloads and GPU work, 30-50% slower.
+        // If the fetch fails, fall back to the style as published.
+        fetch(STYLE_URL)
+            .then(function(r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+            .then(function(style) { delete style.imports; delete style.terrain; return style; })
+            .catch(function(e) {
+                console.warn("Using published style as-is", e);
+                return 'mapbox://styles/jsucher/clviopqwy03a301phb7jb8t4x';
+            })
+            .then(function(style) {
+                L.mapboxGL({ accessToken: MAPBOX_TOKEN, style: style }).addTo(map);
+            });
         map.setMinZoom(11);
         map.setMaxZoom(18);
 
@@ -355,6 +371,22 @@
             }
         }
 
+        // Creating ~2,000 markers at once blocks the main thread (~180 ms on a fast
+        // laptop, much more on phones) while the basemap is trying to draw. Add them
+        // in small batches, on-screen buses first.
+        function loadSnapshot(list) {
+            var view = map.getBounds().pad(0.25);
+            list.sort(function(a, b) {
+                return (view.contains([b.lat, b.lon]) ? 1 : 0) - (view.contains([a.lat, a.lon]) ? 1 : 0);
+            });
+            var i = 0;
+            (function batch() {
+                list.slice(i, i + 250).forEach(upsertBus);
+                i += 250;
+                if (i < list.length) requestAnimationFrame(batch);
+            })();
+        }
+
         var reconnectDelay = 1000;
         function connect() {
             var ws = new WebSocket("wss://" + window.location.hostname + ":8001/ws");
@@ -365,7 +397,7 @@
                 var msg = JSON.parse(event.data);
                 syncClock(msg.server_time);
                 if (msg.type === "snapshot") {
-                    msg.buses.forEach(upsertBus);
+                    loadSnapshot(msg.buses);
                 } else if (msg.type === "update") {
                     upsertBus(msg);
                 }
