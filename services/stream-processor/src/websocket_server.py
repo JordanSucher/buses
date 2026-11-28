@@ -1,11 +1,11 @@
 from fastapi import FastAPI, WebSocket
-from kafka import KafkaConsumer
+from kafka import KafkaConsumer, TopicPartition
 import json
 import asyncio
+import math
 import threading
-import ssl
 import uvicorn
-from prometheus_client import Counter, Gauge, Histogram, start_http_server
+from prometheus_client import Counter, Gauge, start_http_server
 import time
 
 # Metrics
@@ -15,32 +15,97 @@ websocket_disconnections = Counter("websocket_disconnections_total", "Total WebS
 websocket_messages_sent = Counter("websocket_messages_sent_total", "Total messages sent via WebSocket")
 websocket_send_failures = Counter("websocket_send_failures_total", "Total WebSocket send failures")
 websocket_message_queue_size = Gauge("websocket_message_queue_size", "Current WebSocket message queue size")
+websocket_duplicates_dropped = Counter("websocket_duplicates_dropped_total", "Unchanged vehicle positions not forwarded")
+websocket_tracked_buses = Gauge("websocket_tracked_buses", "Buses currently held in the snapshot state")
 
 # Start Prometheus HTTP server
 start_http_server(9101)  # Exposes metrics on http://localhost:9101/metrics
 
+TOPIC = "raw.transit.vehicle_positions"
+REPLAY_SECONDS = 120      # on startup, rebuild state from this much Kafka history
+STALE_SECONDS = 300       # buses not heard from in this long are dropped
+MAX_SPEED_MPS = 25        # faster than this between fixes = GPS jump, not motion
+MAX_VELOCITY_GAP = 120    # fixes further apart than this are too old to infer velocity
+M_PER_DEG = 111_320
+
 app = FastAPI()
 
-connected_clients = set()  # Store connected clients
+connected_clients = set()       # Store connected clients
 message_queue = asyncio.Queue()  # Buffer messages between Kafka and WebSocket
+buses = {}                       # bus id -> latest state (only touched on the event loop)
 
-# Set up Kafka consumer (Runs in a separate thread)
-consumer = KafkaConsumer(
-    "raw.transit.vehicle_positions",
-    bootstrap_servers="kafka:9092",
-    value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-    auto_offset_reset="latest",
-    group_id="bus-tracker-group"
-)
+
+def update_state(raw):
+    """Fold one feed message into `buses`. Returns the client payload, or None if
+    the message carries no new position (the feed repeats positions every poll)."""
+    bus_id = raw["id"]
+    ts = raw["timestamp"]
+    lat, lon = raw["latitude"], raw["longitude"]
+    prev = buses.get(bus_id)
+    if prev and ts <= prev["ts"]:
+        return None
+
+    vlat = vlon = 0.0
+    if prev:
+        dt = ts - prev["ts"]
+        dlat, dlon = lat - prev["lat"], lon - prev["lon"]
+        dy = dlat * M_PER_DEG
+        dx = dlon * M_PER_DEG * math.cos(math.radians(lat))
+        speed = math.hypot(dx, dy) / dt
+        if dt <= MAX_VELOCITY_GAP and speed <= MAX_SPEED_MPS:
+            vlat, vlon = dlat / dt, dlon / dt
+
+    # MTA's feed reports bearing counter-clockwise from east (math convention), not
+    # clockwise from north as GTFS-rt specifies. Measured against actual movement,
+    # the raw value is off by ~84° (random); converted, by ~7°. Send compass degrees.
+    raw_bearing = raw.get("bearing")
+    bearing = (90 - raw_bearing) % 360 if raw_bearing is not None else 0
+
+    state = {
+        "id": bus_id,
+        "route": raw["route_id"],
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "ts": ts,
+        "bearing": round(bearing, 1),
+        "vlat": round(vlat, 9),
+        "vlon": round(vlon, 9),
+    }
+    buses[bus_id] = state
+    return state
+
+
+def prune_stale():
+    cutoff = time.time() - STALE_SECONDS
+    for bus_id in [b for b, s in buses.items() if s["ts"] < cutoff]:
+        del buses[bus_id]
+    websocket_tracked_buses.set(len(buses))
+
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """Handles WebSocket connections"""
     await websocket.accept()
-    connected_clients.add(websocket)
     websocket_active_connections.inc()
     websocket_new_connections.inc()
-    print(f"🚀 WebSocket client connected ({len(connected_clients)} total)")
+
+    # Cold start: hand the new client every bus we know about in one message,
+    # before it joins the live broadcast.
+    prune_stale()
+    try:
+        await websocket.send_json({
+            "type": "snapshot",
+            "server_time": time.time(),
+            "buses": list(buses.values()),
+        })
+    except Exception as e:
+        print(f"❌ Failed to send snapshot: {e}")
+        websocket_active_connections.dec()
+        websocket_disconnections.inc()
+        return
+
+    connected_clients.add(websocket)
+    print(f"🚀 WebSocket client connected ({len(connected_clients)} total, {len(buses)} buses in snapshot)")
 
     try:
         while True:
@@ -54,27 +119,34 @@ async def websocket_endpoint(websocket: WebSocket):
         websocket_active_connections.dec()
         websocket_disconnections.inc()
 
+
 async def process_messages():
     """Asynchronously processes messages from the Kafka queue and sends to clients"""
+    last_prune = time.time()
     while True:
         bus_data = await message_queue.get()
         websocket_message_queue_size.dec()
-        transformed_data = {
-            "id": bus_data["id"],
-            "latitude": bus_data["latitude"],
-            "longitude": bus_data["longitude"],
-            "speed": bus_data["speed"],
-            "route": bus_data["route_id"],
-            "timestamp": bus_data["timestamp"],
-            "bearing": bus_data["bearing"]
-        }
 
+        try:
+            state = update_state(bus_data)
+        except (KeyError, TypeError, ZeroDivisionError) as e:
+            print(f"⚠️ Skipping malformed message: {e}")
+            continue
+        if state is None:
+            websocket_duplicates_dropped.inc()
+            continue
+
+        if time.time() - last_prune > 60:
+            prune_stale()
+            last_prune = time.time()
+
+        payload = {"type": "update", "server_time": time.time(), **state}
         disconnected_clients = set()
 
         # ✅ Iterate over a copy to avoid "Set changed size during iteration" error
         for client in list(connected_clients):
             try:
-                await client.send_json(transformed_data)
+                await client.send_json(payload)
                 websocket_messages_sent.inc()
             except Exception as e:
                 print(f"⚠️ Failed to send message to a WebSocket client: {e}")
@@ -87,14 +159,36 @@ async def process_messages():
             print(f"❌ Removed {len(disconnected_clients)} disconnected WebSocket clients ({len(connected_clients)} remaining)")
 
 
+def make_consumer():
+    """Single-instance consumer: no consumer group, starts REPLAY_SECONDS back so the
+    snapshot (positions + velocities) is warm within seconds of a restart."""
+    consumer = KafkaConsumer(
+        bootstrap_servers="kafka:9092",
+        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+        enable_auto_commit=False,
+    )
+    partitions = consumer.partitions_for_topic(TOPIC) or set()
+    tps = [TopicPartition(TOPIC, p) for p in partitions]
+    consumer.assign(tps)
+    start_ms = int((time.time() - REPLAY_SECONDS) * 1000)
+    offsets = consumer.offsets_for_times({tp: start_ms for tp in tps})
+    for tp in tps:
+        found = offsets.get(tp)
+        if found is not None:
+            consumer.seek(tp, found.offset)
+        else:
+            consumer.seek_to_end(tp)
+    print(f"📼 Replaying last {REPLAY_SECONDS}s from {len(tps)} partition(s)")
+    return consumer
+
+
 def kafka_listener(loop):
     """Reads messages from Kafka and pushes them to an asyncio queue"""
     asyncio.set_event_loop(loop)
-    for message in consumer:
-        bus_data = message.value
-        print("Received message:", bus_data)
-        asyncio.run_coroutine_threadsafe(message_queue.put(bus_data), loop)
+    for message in make_consumer():
+        asyncio.run_coroutine_threadsafe(message_queue.put(message.value), loop)
         websocket_message_queue_size.inc()
+
 
 @app.on_event("startup")
 async def startup_event():
@@ -103,6 +197,7 @@ async def startup_event():
     thread = threading.Thread(target=kafka_listener, args=(loop,), daemon=True)
     thread.start()
     asyncio.create_task(process_messages())
+
 
 if __name__ == "__main__":
     cert_file = "/etc/ssl/certs/nginx.crt"

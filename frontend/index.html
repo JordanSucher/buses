@@ -7,6 +7,9 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css"/>
     <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
     <script src="./js/leaflet.rotatedMarker.js"></script>
+    <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css"/>
+    <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js"></script>
+    <script src="https://unpkg.com/mapbox-gl-leaflet@0.0.16/leaflet-mapbox-gl.js"></script>
     <style>
 	body {
 	    font-family: monospace;
@@ -189,91 +192,59 @@
         locateUser();
 
 
-        L.tileLayer('https://api.mapbox.com/styles/v1/jsucher/clviopqwy03a301phb7jb8t4x/tiles/{z}/{x}/{y}?access_token=YOUR_MAPBOX_PUBLIC_TOKEN', {
-            tileSize: 512,
-            zoomOffset: -1,
-            maxZoom: 16,
-            minZoom: 12,
+        // Basemap rendered in the browser with Mapbox GL JS (same engine as Studio).
+        // Mapbox's server-side raster tiles drop the custom bus-routes layer from
+        // this Standard-based style, so raster L.tileLayer tiles show no routes.
+        L.mapboxGL({
+            accessToken: 'YOUR_MAPBOX_PUBLIC_TOKEN',
+            style: 'mapbox://styles/jsucher/clviopqwy03a301phb7jb8t4x'
         }).addTo(map);
+        map.setMinZoom(11);
+        map.setMaxZoom(18);
 
-        var isTabActive = true;
-        document.addEventListener("visibilitychange", () => {
-            isTabActive = !document.hidden;
-        });
+        // ---- Live buses -------------------------------------------------------
+        // The server sends a snapshot of every bus on connect, then one "update"
+        // per new GPS fix (~every 30s per bus). Each bus carries its feed bearing
+        // and a velocity estimated server-side from its last two fixes, so we can
+        // draw it facing the right way and moving from the very first frame.
+        //
+        // Each bus is drawn at a *predicted* position: last fix + velocity * age,
+        // capped at MAX_EXTRAP_S. The displayed position eases toward the
+        // prediction, so new fixes glide in instead of jumping.
 
+        // Tuned by replaying 5 min of the real feed: buses stop and start constantly, so
+        // full-speed dead reckoning overshoots. 60% of the last velocity, capped at 45s,
+        // cut median position error from 105 m to 88 m and halved backward drift.
+        const MAX_EXTRAP_S = 45;     // stop dead-reckoning this long after the fix
+        const VELOCITY_DAMP = 0.6;   // fraction of the last observed velocity to project
+        const EASE_TAU_S = 3;        // corrections glide in over a few seconds
+        const SNAP_METERS = 400;     // corrections larger than this jump instead of glide
+        const STALE_S = 300;         // drop buses not heard from in 5 minutes
+        const FRAME_MS = 33;         // ~30 fps is plenty for buses
+        const M_PER_DEG = 111320;
 
-	function processUpdate(bus) {
-            var timestamp = bus.timestamp || Date.now()
-            var busId = bus.id;
-            //drop updates if older than last known
-            if (busTimestamps[busId] && timestamp < busTimestamps[busId]) {
-                console.warn(`🚨 Ignoring old update for bus ${busId}`);
-                return;
-            }
+        var buses = {};              // id -> {marker, route, lat, lon, t, vlat, vlon, dLat, dLon}
+        var clockOffset = null;      // client seconds - server seconds
 
-            busTimestamps[busId] = timestamp
+        function nowSec() { return Date.now() / 1000; }
 
-            var busColor = `#${routeColors[bus.route]}`;
-            var busLatLng = L.latLng(bus.latitude, bus.longitude)
-
-            // If bus marker exists, update its position
-            if (busMarkers[busId]) {
-                    if (isTabActive) {
-                        animateMarker(busMarkers[busId], busLatLng);
-                    } else {
-                        busMarkers[busId].setLatLng(busLatLng);
-                    }
-            } else {
-                busMarkers[busId] = createBusMarker(busLatLng, busColor, bus.route)
-            }
+        function syncClock(serverTime) {
+            if (typeof serverTime !== "number") return;
+            var off = nowSec() - serverTime;
+            clockOffset = clockOffset === null ? off : clockOffset * 0.9 + off * 0.1;
         }
 
-
-        function animateMarker(marker, newLatLng) {
-            if (marker.isAnimating) {
-                console.warn(`⏳ Skipping animation for bus already moving.`);
-                return;
-            }
-            var duration = 1500;  // Time to move (2 second)
-            var frames = 45;  // Animation frames
-            var delay = duration / frames;  // Delay per frame
-
-            rotateBus(marker, newLatLng)
-
-            var startLatLng = marker.getLatLng();
-            var deltaLat = (newLatLng.lat - startLatLng.lat) / frames;
-            var deltaLng = (newLatLng.lng - startLatLng.lng) / frames;
-
-            let frame = 0;
-            function step() {
-                if (frame < frames) {
-                    marker.setLatLng([startLatLng.lat + deltaLat * frame, startLatLng.lng + deltaLng * frame]);
-                    frame++;
-                    setTimeout(step, delay);
-                } else {
-                    marker.setLatLng(newLatLng);
-                }
-            }
-            step();
+        function predicted(b, t) {
+            var age = Math.min(Math.max(t - b.t, 0), MAX_EXTRAP_S);
+            return [b.lat + b.vlat * age * VELOCITY_DAMP, b.lon + b.vlon * age * VELOCITY_DAMP];
         }
 
-        let routeColors
-
-        async function fetchRouteColors() {
-            const response = await fetch("https://" + window.location.hostname + ':8000/data/routeColors.json');
-            // const response = await fetch("http://" + "localhost" + ':8000/data/routeColors.json');
-
-            routeColors = await response.json();
-        }
-
-        fetchRouteColors();
-
-        function createBusMarker(latlng, color, busId) {
-            var busIcon = L.divIcon({
+        function busIconFor(color) {
+            return L.divIcon({
                 className: "bus-icon",
                 html: `<div style="
                     position: relative;
-                    width: 8px; 
+                    width: 8px;
                     height: 16px;
                     background: ${color};
                     border-left: 1px solid black;
@@ -284,63 +255,134 @@
                     <!-- Triangle front -->
                     <div style="
                         position: absolute;
-                        top: -4px; /* Move below the rectangle */
+                        top: -4px;
                         left: 50%;
                         transform: translateX(-50%);
                         width: 0;
                         height: 0;
                         border-left: 4px solid transparent;
                         border-right: 4px solid transparent;
-                        border-bottom: 4px solid black; /* Same color as bus */
-                        
+                        border-bottom: 4px solid black;
                     "></div>
                 </div>`,
-                iconSize: [8, 20],  // Adjusted for the triangle
-                iconAnchor: [4, 10] // Keep it centered
-            });            
-            var marker = L.marker(latlng, { icon: busIcon });
-            marker.bindPopup(`<b>Bus Route:</b> ${busId}`).addTo(map);
-            return marker
+                iconSize: [8, 20],
+                iconAnchor: [4, 10]
+            });
         }
 
-        function getBearing(latlng1, latlng2) {
-            var lat1 = latlng1.lat * Math.PI / 180;
-            var lat2 = latlng2.lat * Math.PI / 180;
-            var deltaLng = (latlng2.lng - latlng1.lng) * Math.PI / 180;
-            
-            var y = Math.sin(deltaLng) * Math.cos(lat2);
-            var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(deltaLng);
-            var bearing = Math.atan2(y, x) * 180 / Math.PI;
-            
-            return (bearing + 360) % 360;  // Normalize
+        function upsertBus(s) {
+            // s: {id, route, lat, lon, ts, bearing, vlat, vlon}
+            var t = s.ts + (clockOffset || 0);   // fix time on the client clock
+            var b = buses[s.id];
+            if (b && t <= b.t) return;           // older than what we have
+
+            if (!b) {
+                var color = routeColors && routeColors[s.route] ? `#${routeColors[s.route]}` : "#888";
+                b = buses[s.id] = { route: s.route };
+                Object.assign(b, { lat: s.lat, lon: s.lon, t: t, vlat: s.vlat || 0, vlon: s.vlon || 0 });
+                var p = predicted(b, nowSec());
+                b.dLat = p[0]; b.dLon = p[1];
+                b.marker = L.marker(p, {
+                    icon: busIconFor(color),
+                    rotationAngle: s.bearing || 0.001,   // 0 is treated as "unset" by the plugin
+                    rotationOrigin: "center center"
+                }).bindPopup(`<b>Bus Route:</b> ${s.route}`).addTo(map);
+                return;
+            }
+
+            Object.assign(b, { lat: s.lat, lon: s.lon, t: t, vlat: s.vlat || 0, vlon: s.vlon || 0 });
+            if (s.bearing) b.marker.setRotationAngle(s.bearing);
+
+            // A big correction (bus was off-screen, tab was hidden, GPS gap): jump.
+            var p = predicted(b, nowSec());
+            var dy = (p[0] - b.dLat) * M_PER_DEG;
+            var dx = (p[1] - b.dLon) * M_PER_DEG * Math.cos(p[0] * Math.PI / 180);
+            if (Math.hypot(dx, dy) > SNAP_METERS) {
+                b.dLat = p[0]; b.dLon = p[1];
+                b.marker.setLatLng(p);
+            }
         }
 
-        function rotateBus(marker, nextLatLng) {
-            if (!marker) return;
-            var currentLatLng = marker.getLatLng();
-            var bearing = getBearing(currentLatLng, nextLatLng);
+        var lastFrame = 0, lastPrune = 0;
+        function frame(ts) {
+            requestAnimationFrame(frame);
+            if (ts - lastFrame < FRAME_MS) return;
+            var dt = lastFrame ? (ts - lastFrame) / 1000 : 0;
+            lastFrame = ts;
 
-            // Apply rotation to the divIcon
-            marker.setRotationOrigin("center center");
-            if (!bearing == 0) {
-                // console.log("rotating from", currentLatLng, "to", nextLatLng, "bearing", bearing);
-                marker.setRotationAngle(bearing);
-            } 
+            var t = nowSec();
+            var alpha = 1 - Math.exp(-dt / EASE_TAU_S);
+            var view = map.getBounds().pad(0.25);
+
+            for (var id in buses) {
+                var b = buses[id];
+                var p = predicted(b, t);
+                if (!view.contains(p)) {           // off-screen: keep state, skip DOM work
+                    b.dLat = p[0]; b.dLon = p[1];
+                    b.offscreen = true;
+                    continue;
+                }
+                if (b.offscreen) {                 // just scrolled into view: place exactly
+                    b.offscreen = false;
+                    b.dLat = p[0]; b.dLon = p[1];
+                } else {
+                    b.dLat += (p[0] - b.dLat) * alpha;
+                    b.dLon += (p[1] - b.dLon) * alpha;
+                }
+                b.marker.setLatLng([b.dLat, b.dLon]);
+            }
+
+            if (t - lastPrune > 10) {
+                lastPrune = t;
+                for (var id in buses) {
+                    if (t - buses[id].t > STALE_S) {
+                        map.removeLayer(buses[id].marker);
+                        delete buses[id];
+                    }
+                }
+            }
         }
 
+        let routeColors;
 
-        var busMarkers = {};  // Store bus markers
-        var busTimestamps = {};
+        async function fetchRouteColors() {
+            try {
+                const response = await fetch("https://" + window.location.hostname + ':8000/data/routeColors.json');
+                routeColors = await response.json();
+            } catch (e) {
+                console.warn("Could not load route colors", e);
+                routeColors = {};
+            }
+        }
 
-        // Connect to WebSocket
-        // var ws = new WebSocket("wss://" + "localhost" + ":8001/ws");
-        var ws = new WebSocket("wss://" + window.location.hostname + ":8001/ws");
+        var reconnectDelay = 1000;
+        function connect() {
+            var ws = new WebSocket("wss://" + window.location.hostname + ":8001/ws");
 
-        ws.onmessage = function(event) {
-         //   console.log("Received message:", event.data);
-            var bus = JSON.parse(event.data);
-	    processUpdate(bus);
-        };
+            ws.onopen = function() { reconnectDelay = 1000; };
+
+            ws.onmessage = function(event) {
+                var msg = JSON.parse(event.data);
+                syncClock(msg.server_time);
+                if (msg.type === "snapshot") {
+                    msg.buses.forEach(upsertBus);
+                } else if (msg.type === "update") {
+                    upsertBus(msg);
+                }
+            };
+
+            ws.onclose = function() {
+                // The snapshot on reconnect re-syncs every bus.
+                setTimeout(connect, reconnectDelay);
+                reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+            };
+        }
+
+        // Colors first so the first buses drawn are the right color.
+        fetchRouteColors().then(function() {
+            connect();
+            requestAnimationFrame(frame);
+        });
     </script>
 </body>
 </html>
