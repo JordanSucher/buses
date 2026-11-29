@@ -363,7 +363,7 @@
 
         async function fetchRouteColors() {
             try {
-                const response = await fetch("https://" + window.location.hostname + ':8000/data/routeColors.json');
+                const response = await fetch('/data/routeColors.json');
                 routeColors = await response.json();
             } catch (e) {
                 console.warn("Could not load route colors", e);
@@ -389,7 +389,9 @@
 
         var reconnectDelay = 1000;
         function connect() {
-            var ws = new WebSocket("wss://" + window.location.hostname + ":8001/ws");
+            // Same origin as the page (nginx proxies /ws), so it works on networks
+            // that block non-standard ports.
+            var ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
 
             ws.onopen = function() { reconnectDelay = 1000; };
 

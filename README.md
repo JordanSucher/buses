@@ -17,6 +17,6 @@ Runtime data stays on the server: `db-data/`, `grafana-data/`, `prometheus-data/
 
 ## Admin tools
 
-Grafana and Metabase are served at `/grafana/` and `/metabase/`. Kafka UI (8080), the Flink dashboard (8081), Prometheus (9090) and cadvisor (8082) listen only on localhost, so reach them through an SSH tunnel:
+Grafana and Metabase are served at `/grafana/` and `/metabase/`. Everything else listens only on localhost: Kafka UI (8080), the Flink dashboard (8081), Prometheus (9090), cadvisor (8082), and the data/WebSocket/API services (8000–8002), which nginx serves on 443 at `/data/`, `/ws` and `/api/`, so reach them through an SSH tunnel:
 
     ssh -L 8080:localhost:8080 -L 8081:localhost:8081 -L 9090:localhost:9090 <server>

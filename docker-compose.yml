@@ -66,7 +66,7 @@ services:
       - SSL_CERT_FILE=/etc/ssl/certs/nginx.crt  # Share cert with frontend
       - SSL_KEY_FILE=/etc/ssl/certs/nginx.key
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     expose:
       - "9101"
     volumes:
@@ -86,7 +86,7 @@ services:
   analytics-api:
     build: ./services/analytics-api
     ports:
-      - "8002:8000"
+      - "127.0.0.1:8002:8000"
     environment:
       - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
       - SSL_CERT_FILE=/etc/ssl/certs/nginx.crt  # Share cert with frontend
@@ -103,7 +103,7 @@ services:
   data-server:
     build: ./data
     ports:
-      - "8000:443"  # Map container’s port 80 to host port 8000
+      - "127.0.0.1:8000:443"  # Map container’s port 80 to host port 8000
     restart: always
     environment:
       - SSL_CERT_FILE=/etc/ssl/certs/nginx.crt  # Share cert with frontend
