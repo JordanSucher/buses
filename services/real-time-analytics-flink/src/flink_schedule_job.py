@@ -125,7 +125,12 @@ t_env.create_temporary_view('first_arrivals', first_arrivals)
 data = t_env.sql_query("""
 WITH base_times AS (
     -- 🛠   Compute `base_scheduled_time` first (convert scheduled time correctly)
-    SELECT 
+    -- STATE_TTL: a regular join keeps both inputs in state forever. Arrivals (f)
+    -- match the already-loaded schedule immediately, so they only need to be kept
+    -- briefly; without a TTL this state grew without bound and, with incremental
+    -- checkpoints, filled the disk. The schedule side (s) is loaded once at
+    -- startup and must NOT expire, so it gets no TTL (and no global TTL is set).
+    SELECT /*+ STATE_TTL('f' = '1h') */
         f.trip_id,
         f.route_id,
         f.stop_id,

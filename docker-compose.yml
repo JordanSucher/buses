@@ -132,6 +132,8 @@ services:
 
     volumes:
       - ./analytics-static:/opt/flink/static-data
+      # Shared so the JobManager can delete old checkpoints the TaskManager wrote
+      - flink-checkpoints:/opt/flink/checkpoints
 
   flink-taskmanager:
     build: ./flink-custom
@@ -157,6 +159,8 @@ services:
         metrics.reporter.prom.interval: 10 SECONDS
     volumes:
       - ./analytics-static:/opt/flink/static-data
+      # Shared so the JobManager can delete old checkpoints the TaskManager wrote
+      - flink-checkpoints:/opt/flink/checkpoints
 
   flink-gtfs-processor:
     build: ./services/real-time-analytics-flink
@@ -264,3 +268,6 @@ networks:
     internal: true
   default:
     driver: bridge
+
+volumes:
+  flink-checkpoints:
