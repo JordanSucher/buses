@@ -6,7 +6,6 @@
     <title>Live Bus Tracker</title>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css"/>
     <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
-    <script src="./js/leaflet.rotatedMarker.js"></script>
     <script src="./config.js"></script>
     <link rel="preconnect" href="https://api.mapbox.com" crossorigin/>
     <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css"/>
@@ -208,7 +207,9 @@
                 return 'mapbox://styles/jsucher/clviopqwy03a301phb7jb8t4x';
             })
             .then(function(style) {
-                L.mapboxGL({ accessToken: MAPBOX_TOKEN, style: style }).addTo(map);
+                var layer = L.mapboxGL({ accessToken: MAPBOX_TOKEN, style: style }).addTo(map);
+                var gl = layer.getMapboxMap();
+                if (gl.isStyleLoaded()) setupBusLayer(gl); else gl.once('load', function() { setupBusLayer(gl); });
             });
         map.setMinZoom(11);
         map.setMaxZoom(18);
@@ -231,10 +232,9 @@
         const EASE_TAU_S = 3;        // corrections glide in over a few seconds
         const SNAP_METERS = 400;     // corrections larger than this jump instead of glide
         const STALE_S = 300;         // drop buses not heard from in 5 minutes
-        const FRAME_MS = 33;         // ~30 fps is plenty for buses
         const M_PER_DEG = 111320;
 
-        var buses = {};              // id -> {marker, route, lat, lon, t, vlat, vlon, dLat, dLon}
+        var buses = {};              // id -> {feature, route, lat, lon, t, vlat, vlon, dLat, dLon}
         var clockOffset = null;      // client seconds - server seconds
 
         function nowSec() { return Date.now() / 1000; }
@@ -250,36 +250,59 @@
             return [b.lat + b.vlat * age * VELOCITY_DAMP, b.lon + b.vlon * age * VELOCITY_DAMP];
         }
 
-        function busIconFor(color) {
-            return L.divIcon({
-                className: "bus-icon",
-                html: `<div style="
-                    position: relative;
-                    width: 8px;
-                    height: 16px;
-                    background: ${color};
-                    border-left: 1px solid black;
-                    border-right: 1px solid black;
-                    border-bottom: 1px solid black;
-                    border-radius: 2px;
-                ">
-                    <!-- Triangle front -->
-                    <div style="
-                        position: absolute;
-                        top: -4px;
-                        left: 50%;
-                        transform: translateX(-50%);
-                        width: 0;
-                        height: 0;
-                        border-left: 4px solid transparent;
-                        border-right: 4px solid transparent;
-                        border-bottom: 4px solid black;
-                    "></div>
-                </div>`,
-                iconSize: [8, 20],
-                iconAnchor: [4, 10]
-            });
+        // ---- Drawing: one GL symbol layer instead of ~2,000 HTML markers --------
+        // Every bus is a point in a single GeoJSON source, drawn by Mapbox GL on the
+        // GPU with the basemap. Moving 2,000 DOM elements every frame (and Leaflet
+        // repositioning all of them on every zoom) was the main cost on phones.
+        var glMap = null;            // set once the basemap style has loaded
+        var busFeatures = [];        // GeoJSON features, one per bus (mutated in place)
+        const SOURCE_MS = 66;        // push positions to GL ~15x/s; smooth for buses
+
+        // One icon per route color, drawn on demand: colored body with a black
+        // outline and a black arrow at the front (same look as the old markers).
+        function drawBusIcon(gl, id) {
+            var hex = id.slice(4), r = 2;                        // id = "bus-RRGGBB"
+            var w = 8 * r, h = 20 * r;
+            var c = document.createElement("canvas"); c.width = w; c.height = h;
+            var ctx = c.getContext("2d");
+            ctx.fillStyle = "#000";                              // front arrow
+            ctx.beginPath(); ctx.moveTo(w / 2, 0); ctx.lineTo(w, 4 * r); ctx.lineTo(0, 4 * r); ctx.fill();
+            ctx.beginPath(); ctx.roundRect(0, 4 * r, w, 16 * r, 2 * r); ctx.fill();   // outline
+            ctx.fillStyle = "#" + hex;                           // body
+            ctx.beginPath(); ctx.roundRect(r, 4 * r, w - 2 * r, 15 * r, [0, 0, r, r]); ctx.fill();
+            gl.addImage(id, ctx.getImageData(0, 0, w, h), { pixelRatio: r });
         }
+
+        function setupBusLayer(gl) {
+            gl.on("styleimagemissing", function(e) {
+                if (e.id.startsWith("bus-")) drawBusIcon(gl, e.id);
+            });
+            gl.addSource("buses", { type: "geojson", data: { type: "FeatureCollection", features: busFeatures } });
+            gl.addLayer({
+                id: "buses",
+                type: "symbol",
+                source: "buses",
+                layout: {
+                    "icon-image": ["concat", "bus-", ["get", "color"]],
+                    "icon-rotate": ["get", "bearing"],
+                    "icon-rotation-alignment": "map",
+                    "icon-allow-overlap": true,
+                    "icon-ignore-placement": true,
+                    "icon-size": ["interpolate", ["linear"], ["zoom"], 11, 0.6, 14, 1, 17, 1.3]
+                }
+            });
+            glMap = gl;
+        }
+
+        // Popups: ask GL which bus is under the click.
+        map.on("click", function(e) {
+            if (!glMap) return;
+            var p = glMap.project([e.latlng.lng, e.latlng.lat]);
+            var hit = glMap.queryRenderedFeatures([[p.x - 8, p.y - 8], [p.x + 8, p.y + 8]], { layers: ["buses"] });
+            if (hit.length) {
+                L.popup().setLatLng(e.latlng).setContent("<b>Bus Route:</b> " + hit[0].properties.route).openOn(map);
+            }
+        });
 
         function upsertBus(s) {
             // s: {id, route, lat, lon, ts, bearing, vlat, vlon}
@@ -288,70 +311,58 @@
             if (b && t <= b.t) return;           // older than what we have
 
             if (!b) {
-                var color = routeColors && routeColors[s.route] ? `#${routeColors[s.route]}` : "#888";
+                var color = (routeColors && routeColors[s.route]) || "888888";
                 b = buses[s.id] = { route: s.route };
                 Object.assign(b, { lat: s.lat, lon: s.lon, t: t, vlat: s.vlat || 0, vlon: s.vlon || 0 });
                 var p = predicted(b, nowSec());
                 b.dLat = p[0]; b.dLon = p[1];
-                b.marker = L.marker(p, {
-                    icon: busIconFor(color),
-                    rotationAngle: s.bearing || 0.001,   // 0 is treated as "unset" by the plugin
-                    rotationOrigin: "center center"
-                }).bindPopup(`<b>Bus Route:</b> ${s.route}`).addTo(map);
+                b.feature = {
+                    type: "Feature",
+                    geometry: { type: "Point", coordinates: [p[1], p[0]] },
+                    properties: { route: s.route, color: color, bearing: s.bearing || 0 }
+                };
+                busFeatures.push(b.feature);
                 return;
             }
 
             Object.assign(b, { lat: s.lat, lon: s.lon, t: t, vlat: s.vlat || 0, vlon: s.vlon || 0 });
-            if (s.bearing) b.marker.setRotationAngle(s.bearing);
+            if (s.bearing) b.feature.properties.bearing = s.bearing;
 
-            // A big correction (bus was off-screen, tab was hidden, GPS gap): jump.
+            // A big correction (tab was hidden, GPS gap): jump instead of gliding.
             var p = predicted(b, nowSec());
             var dy = (p[0] - b.dLat) * M_PER_DEG;
             var dx = (p[1] - b.dLon) * M_PER_DEG * Math.cos(p[0] * Math.PI / 180);
-            if (Math.hypot(dx, dy) > SNAP_METERS) {
-                b.dLat = p[0]; b.dLon = p[1];
-                b.marker.setLatLng(p);
-            }
+            if (Math.hypot(dx, dy) > SNAP_METERS) { b.dLat = p[0]; b.dLon = p[1]; }
         }
 
         var lastFrame = 0, lastPrune = 0;
         function frame(ts) {
             requestAnimationFrame(frame);
-            if (ts - lastFrame < FRAME_MS) return;
+            if (ts - lastFrame < SOURCE_MS) return;
             var dt = lastFrame ? (ts - lastFrame) / 1000 : 0;
             lastFrame = ts;
 
             var t = nowSec();
             var alpha = 1 - Math.exp(-dt / EASE_TAU_S);
-            var view = map.getBounds().pad(0.25);
-
             for (var id in buses) {
                 var b = buses[id];
                 var p = predicted(b, t);
-                if (!view.contains(p)) {           // off-screen: keep state, skip DOM work
-                    b.dLat = p[0]; b.dLon = p[1];
-                    b.offscreen = true;
-                    continue;
-                }
-                if (b.offscreen) {                 // just scrolled into view: place exactly
-                    b.offscreen = false;
-                    b.dLat = p[0]; b.dLon = p[1];
-                } else {
-                    b.dLat += (p[0] - b.dLat) * alpha;
-                    b.dLon += (p[1] - b.dLon) * alpha;
-                }
-                b.marker.setLatLng([b.dLat, b.dLon]);
+                b.dLat += (p[0] - b.dLat) * alpha;
+                b.dLon += (p[1] - b.dLon) * alpha;
+                var c = b.feature.geometry.coordinates;
+                c[0] = b.dLon; c[1] = b.dLat;
             }
 
             if (t - lastPrune > 10) {
                 lastPrune = t;
+                var pruned = false;
                 for (var id in buses) {
-                    if (t - buses[id].t > STALE_S) {
-                        map.removeLayer(buses[id].marker);
-                        delete buses[id];
-                    }
+                    if (t - buses[id].t > STALE_S) { delete buses[id]; pruned = true; }
                 }
+                if (pruned) busFeatures = Object.values(buses).map(function(b) { return b.feature; });
             }
+
+            if (glMap) glMap.getSource("buses").setData({ type: "FeatureCollection", features: busFeatures });
         }
 
         let routeColors;
@@ -366,22 +377,6 @@
             }
         }
 
-        // Creating ~2,000 markers at once blocks the main thread (~180 ms on a fast
-        // laptop, much more on phones) while the basemap is trying to draw. Add them
-        // in small batches, on-screen buses first.
-        function loadSnapshot(list) {
-            var view = map.getBounds().pad(0.25);
-            list.sort(function(a, b) {
-                return (view.contains([b.lat, b.lon]) ? 1 : 0) - (view.contains([a.lat, a.lon]) ? 1 : 0);
-            });
-            var i = 0;
-            (function batch() {
-                list.slice(i, i + 250).forEach(upsertBus);
-                i += 250;
-                if (i < list.length) requestAnimationFrame(batch);
-            })();
-        }
-
         var reconnectDelay = 1000;
         function connect() {
             // Same origin as the page (nginx proxies /ws), so it works on networks
@@ -394,7 +389,7 @@
                 var msg = JSON.parse(event.data);
                 syncClock(msg.server_time);
                 if (msg.type === "snapshot") {
-                    loadSnapshot(msg.buses);
+                    msg.buses.forEach(upsertBus);
                 } else if (msg.type === "update") {
                     upsertBus(msg);
                 }
