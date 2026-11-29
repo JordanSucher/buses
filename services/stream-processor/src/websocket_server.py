@@ -6,7 +6,9 @@ import math
 import threading
 import uvicorn
 from prometheus_client import Counter, Gauge, start_http_server
+import os
 import time
+from src.route_shapes import RouteShapes
 
 # Metrics
 websocket_active_connections = Gauge("websocket_active_connections", "Number of active WebSocket connections")
@@ -27,12 +29,27 @@ STALE_SECONDS = 300       # buses not heard from in this long are dropped
 MAX_SPEED_MPS = 25        # faster than this between fixes = GPS jump, not motion
 MAX_VELOCITY_GAP = 120    # fixes further apart than this are too old to infer velocity
 M_PER_DEG = 111_320
+PATH_BEHIND_M = 200       # route sent behind the fix (corrections glide along it)
+PATH_AHEAD_M = 500        # route sent ahead of the fix (motion runs along it)
+OFF_ROUTE_M = 60          # fixes further than this from their shape aren't snapped
+
+# Route shapes from the static schedule (mounted from gtfs-routes/). Buses are
+# moved along these in the browser so they stay on the street.
+try:
+    t0 = time.time()
+    route_shapes = RouteShapes(os.environ.get("GTFS_DIR", "/gtfs"))
+    print(f"🗺️ Loaded {len(route_shapes.shapes)} route shapes in {time.time() - t0:.1f}s", flush=True)
+except Exception as e:  # without shapes, buses just hold at their reported positions
+    print(f"⚠️ Route shapes unavailable ({e}); buses won't follow routes", flush=True)
+    route_shapes = None
 
 app = FastAPI()
 
 connected_clients = set()       # Store connected clients
 message_queue = asyncio.Queue()  # Buffer messages between Kafka and WebSocket
-buses = {}                       # bus id -> latest state (only touched on the event loop)
+buses = {}                       # bus id -> latest state sent to clients (event loop only)
+tracks = {}                      # bus id -> {"shape", "s"} internal route position
+websocket_snapped = Counter("websocket_snapped_total", "Fixes snapped to their route shape", ["result"])
 
 
 def update_state(raw):
@@ -45,15 +62,31 @@ def update_state(raw):
     if prev and ts <= prev["ts"]:
         return None
 
-    vlat = vlon = 0.0
-    if prev:
-        dt = ts - prev["ts"]
-        dlat, dlon = lat - prev["lat"], lon - prev["lon"]
-        dy = dlat * M_PER_DEG
-        dx = dlon * M_PER_DEG * math.cos(math.radians(lat))
-        speed = math.hypot(dx, dy) / dt
-        if dt <= MAX_VELOCITY_GAP and speed <= MAX_SPEED_MPS:
-            vlat, vlon = dlat / dt, dlon / dt
+    # Position along the route: snap to the trip's shape and send the piece of
+    # route around the bus, so the browser moves it along the street instead of
+    # in a straight line (which cut corners through parks and buildings).
+    route = {}
+    sid, shape = route_shapes.shape_for_trip(raw.get("trip_id", "")) if route_shapes else (None, None)
+    if shape is not None:
+        track = tracks.get(bus_id)
+        hint = track["s"] if track and track["shape"] == sid else None
+        off, s_along, _ = shape.project(lat, lon, hint)
+        if off <= OFF_ROUTE_M:
+            vs = 0.0
+            if hint is not None and prev:
+                dt = ts - prev["ts"]
+                if 0 < dt <= MAX_VELOCITY_GAP:
+                    vs = min(max((s_along - hint) / dt, 0.0), MAX_SPEED_MPS)  # never backwards
+            path, path_start = shape.segment(s_along - PATH_BEHIND_M, s_along + PATH_AHEAD_M)
+            route = {"path": path, "pos": round(s_along - path_start, 1), "vs": round(vs, 2)}
+            tracks[bus_id] = {"shape": sid, "s": s_along}
+            websocket_snapped.labels("snapped").inc()
+        else:
+            tracks.pop(bus_id, None)
+            websocket_snapped.labels("off_route").inc()
+    else:
+        tracks.pop(bus_id, None)
+        websocket_snapped.labels("no_shape").inc()
 
     # MTA's feed reports bearing counter-clockwise from east (math convention), not
     # clockwise from north as GTFS-rt specifies. Measured against actual movement,
@@ -68,8 +101,7 @@ def update_state(raw):
         "lon": round(lon, 6),
         "ts": ts,
         "bearing": round(bearing, 1),
-        "vlat": round(vlat, 9),
-        "vlon": round(vlon, 9),
+        **route,
     }
     buses[bus_id] = state
     return state
@@ -79,6 +111,7 @@ def prune_stale():
     cutoff = time.time() - STALE_SECONDS
     for bus_id in [b for b, s in buses.items() if s["ts"] < cutoff]:
         del buses[bus_id]
+        tracks.pop(bus_id, None)
     websocket_tracked_buses.set(len(buses))
 
 

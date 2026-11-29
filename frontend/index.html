@@ -220,9 +220,11 @@
         // and a velocity estimated server-side from its last two fixes, so we can
         // draw it facing the right way and moving from the very first frame.
         //
-        // Each bus is drawn at a *predicted* position: last fix + velocity * age,
-        // capped at MAX_EXTRAP_S. The displayed position eases toward the
-        // prediction, so new fixes glide in instead of jumping.
+        // Each bus moves *along its route*: the server sends the piece of route
+        // around each fix (path), where the fix is on it (pos) and the speed along
+        // the route (vs). Straight-line motion cut corners through parks and
+        // buildings; moving along the path keeps buses on the street, takes the
+        // heading from the street, and corrections glide along the route too.
 
         // Tuned by replaying 5 min of the real feed: buses stop and start constantly, so
         // full-speed dead reckoning overshoots. 60% of the last velocity, capped at 45s,
@@ -230,11 +232,12 @@
         const MAX_EXTRAP_S = 45;     // stop dead-reckoning this long after the fix
         const VELOCITY_DAMP = 0.6;   // fraction of the last observed velocity to project
         const EASE_TAU_S = 3;        // corrections glide in over a few seconds
-        const SNAP_METERS = 400;     // corrections larger than this jump instead of glide
+        const SNAP_METERS = 40;      // displayed bus further than this from its new path: jump
+        const BACKTRACK_M = 150;     // overshoots smaller than this wait instead of reversing
         const STALE_S = 300;         // drop buses not heard from in 5 minutes
         const M_PER_DEG = 111320;
 
-        var buses = {};              // id -> {feature, route, lat, lon, t, vlat, vlon, dLat, dLon}
+        var buses = {};              // id -> {feature, route, lat, lon, t, path, pos, vs, d}
         var clockOffset = null;      // client seconds - server seconds
 
         function nowSec() { return Date.now() / 1000; }
@@ -245,9 +248,46 @@
             clockOffset = clockOffset === null ? off : clockOffset * 0.9 + off * 0.1;
         }
 
-        function predicted(b, t) {
+        // Paths are short polylines (median 5 points), so plain loops are fine.
+        var KX = Math.cos(40.7 * Math.PI / 180);   // flat projection good to <1 m across NYC
+        function buildPath(pts) {
+            var cum = [0];
+            for (var i = 1; i < pts.length; i++) {
+                var dy = (pts[i][0] - pts[i - 1][0]) * M_PER_DEG;
+                var dx = (pts[i][1] - pts[i - 1][1]) * M_PER_DEG * KX;
+                cum.push(cum[i - 1] + Math.hypot(dx, dy));
+            }
+            return { pts: pts, cum: cum, len: cum[cum.length - 1] };
+        }
+
+        // Point and street heading at distance d along a path.
+        function pathPoint(path, d) {
+            var pts = path.pts, cum = path.cum, i = 0;
+            d = Math.max(0, Math.min(path.len, d));
+            while (i < pts.length - 2 && cum[i + 1] < d) i++;
+            var seg = cum[i + 1] - cum[i], f = seg ? (d - cum[i]) / seg : 0;
+            var a = pts[i], b = pts[i + 1];
+            var heading = (Math.atan2((b[1] - a[1]) * KX, b[0] - a[0]) * 180 / Math.PI + 360) % 360;
+            return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, heading];
+        }
+
+        // Nearest point on a path to (lat, lon): {d: distance along, off: metres away}.
+        function projectOnPath(path, lat, lon) {
+            var best = { d: 0, off: Infinity }, pts = path.pts;
+            for (var i = 0; i < pts.length - 1; i++) {
+                var ax = pts[i][1] * KX, ay = pts[i][0], bx = pts[i + 1][1] * KX, by = pts[i + 1][0];
+                var px = lon * KX, py = lat, dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
+                var f = L2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L2)) : 0;
+                var off = Math.hypot(px - (ax + f * dx), py - (ay + f * dy)) * M_PER_DEG;
+                if (off < best.off) best = { d: path.cum[i] + f * (path.cum[i + 1] - path.cum[i]), off: off };
+            }
+            return best;
+        }
+
+        // Where the bus should be now along its path: fix + damped route speed * age.
+        function predictedD(b, t) {
             var age = Math.min(Math.max(t - b.t, 0), MAX_EXTRAP_S);
-            return [b.lat + b.vlat * age * VELOCITY_DAMP, b.lon + b.vlon * age * VELOCITY_DAMP];
+            return Math.min(b.pos + b.vs * VELOCITY_DAMP * age, b.path.len);
         }
 
         // ---- Drawing: one GL symbol layer instead of ~2,000 HTML markers --------
@@ -294,45 +334,61 @@
             glMap = gl;
         }
 
+        function busAt(latlng) {
+            var p = glMap.project([latlng.lng, latlng.lat]);
+            return glMap.queryRenderedFeatures([[p.x - 8, p.y - 8], [p.x + 8, p.y + 8]], { layers: ["buses"] })[0];
+        }
+
+        // Pointer cursor over a bus, so it's clear buses are clickable. Checked at
+        // most once per frame however fast the mouse moves.
+        var hoverPending = null;
+        map.on("mousemove", function(e) {
+            if (!glMap) return;
+            if (hoverPending === null) requestAnimationFrame(function() {
+                map.getContainer().style.cursor = busAt(hoverPending) ? "pointer" : "";
+                hoverPending = null;
+            });
+            hoverPending = e.latlng;
+        });
+        map.on("mouseout", function() { map.getContainer().style.cursor = ""; });
+
         // Popups: ask GL which bus is under the click.
         map.on("click", function(e) {
             if (!glMap) return;
-            var p = glMap.project([e.latlng.lng, e.latlng.lat]);
-            var hit = glMap.queryRenderedFeatures([[p.x - 8, p.y - 8], [p.x + 8, p.y + 8]], { layers: ["buses"] });
-            if (hit.length) {
-                L.popup().setLatLng(e.latlng).setContent("<b>Bus Route:</b> " + hit[0].properties.route).openOn(map);
-            }
+            var hit = busAt(e.latlng);
+            if (hit) L.popup().setLatLng(e.latlng).setContent("<b>Bus Route:</b> " + hit.properties.route).openOn(map);
         });
 
         function upsertBus(s) {
-            // s: {id, route, lat, lon, ts, bearing, vlat, vlon}
+            // s: {id, route, lat, lon, ts, bearing, path?, pos?, vs?}
             var t = s.ts + (clockOffset || 0);   // fix time on the client clock
             var b = buses[s.id];
             if (b && t <= b.t) return;           // older than what we have
 
+            var path = s.path && s.path.length > 1 ? buildPath(s.path) : null;
             if (!b) {
                 var color = (routeColors && routeColors[s.route]) || "888888";
                 b = buses[s.id] = { route: s.route };
-                Object.assign(b, { lat: s.lat, lon: s.lon, t: t, vlat: s.vlat || 0, vlon: s.vlon || 0 });
-                var p = predicted(b, nowSec());
-                b.dLat = p[0]; b.dLon = p[1];
                 b.feature = {
                     type: "Feature",
-                    geometry: { type: "Point", coordinates: [p[1], p[0]] },
+                    geometry: { type: "Point", coordinates: [s.lon, s.lat] },
                     properties: { route: s.route, color: color, bearing: s.bearing || 0 }
                 };
                 busFeatures.push(b.feature);
-                return;
             }
+            var shown = b.feature.geometry.coordinates;   // where the bus is drawn now
+            var isNew = b.t === undefined;
+            Object.assign(b, { lat: s.lat, lon: s.lon, t: t, path: path, pos: s.pos || 0, vs: s.vs || 0 });
+            b.feature.properties.bearing = s.bearing || b.feature.properties.bearing;
 
-            Object.assign(b, { lat: s.lat, lon: s.lon, t: t, vlat: s.vlat || 0, vlon: s.vlon || 0 });
-            if (s.bearing) b.feature.properties.bearing = s.bearing;
-
-            // A big correction (tab was hidden, GPS gap): jump instead of gliding.
-            var p = predicted(b, nowSec());
-            var dy = (p[0] - b.dLat) * M_PER_DEG;
-            var dx = (p[1] - b.dLon) * M_PER_DEG * Math.cos(p[0] * Math.PI / 180);
-            if (Math.hypot(dx, dy) > SNAP_METERS) { b.dLat = p[0]; b.dLon = p[1]; }
+            if (path) {
+                // Carry the drawn position onto the new path so the correction
+                // glides along the street; jump if it's somewhere else entirely.
+                var proj = isNew ? null : projectOnPath(path, shown[1], shown[0]);
+                b.d = proj && proj.off <= SNAP_METERS ? proj.d : predictedD(b, nowSec());
+            } else {
+                shown[0] = s.lon; shown[1] = s.lat;          // no route shape: hold at the fix
+            }
         }
 
         var lastFrame = 0, lastPrune = 0;
@@ -346,11 +402,15 @@
             var alpha = 1 - Math.exp(-dt / EASE_TAU_S);
             for (var id in buses) {
                 var b = buses[id];
-                var p = predicted(b, t);
-                b.dLat += (p[0] - b.dLat) * alpha;
-                b.dLon += (p[1] - b.dLon) * alpha;
+                if (!b.path) continue;
+                var target = predictedD(b, t);
+                if (target >= b.d) b.d += (target - b.d) * alpha;      // glide forward
+                else if (b.d - target > BACKTRACK_M) b.d = target;     // far off: jump back
+                // else: prediction overshot slightly; wait rather than reverse
+                var p = pathPoint(b.path, b.d);
                 var c = b.feature.geometry.coordinates;
-                c[0] = b.dLon; c[1] = b.dLat;
+                c[0] = p[1]; c[1] = p[0];
+                b.feature.properties.bearing = p[2];
             }
 
             if (t - lastPrune > 10) {

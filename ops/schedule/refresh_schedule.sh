@@ -86,4 +86,6 @@ fi
 jid=$(curl -s localhost:8081/jobs/overview | python3 -c 'import sys,json; print(next((j["jid"] for j in json.load(sys.stdin)["jobs"] if j["name"].endswith("schedule_adherence") and j["state"]=="RUNNING"), ""))')
 [ -n "$jid" ] && curl -s -X PATCH "localhost:8081/jobs/$jid?mode=cancel" >/dev/null && log "Cancelled schedule_adherence ($jid)"
 docker compose restart flink-gtfs-processor >/dev/null
+# The WebSocket server loads route shapes (gtfs-routes/) at startup.
+docker compose restart websocket-server >/dev/null
 log "Schedule refreshed (${pct}% of live trips matched); schedule_adherence resubmitted."

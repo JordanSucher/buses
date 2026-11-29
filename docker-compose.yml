@@ -73,6 +73,7 @@ services:
     volumes:
       - ./services/stream-processor:/app
       - ./frontend/ssl:/etc/ssl/certs  # Mount the same SSL certs
+      - ./gtfs-routes:/gtfs:ro  # route shapes: buses are moved along their routes
     working_dir: /app
 
   frontend:
