@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Server-side health checks for the bus tracker.
+
+Runs every 2 minutes (systemd timer buses-health.timer) and writes a small JSON
+summary that nginx serves at /health.json. The GitHub Actions monitor
+(.github/workflows/monitor.yml) reads it from outside and fails, which emails
+the repo owner, when anything is unhealthy or when the file goes stale
+(meaning this server or this timer stopped).
+
+Only statuses and counts are published, nothing sensitive.
+Standard library only.
+"""
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import urllib.parse
+import urllib.request
+
+COMPOSE_DIR = "/opt/buses_backend"
+OUT = os.path.join(COMPOSE_DIR, "health", "health.json")
+CERT = "/etc/letsencrypt/live/buses.jordansucher.com/fullchain.pem"
+PROMETHEUS = "http://127.0.0.1:9090"
+FLINK = "http://127.0.0.1:8081"
+
+EXPECTED_FLINK_JOBS = 3
+# One-shot job submitter; its container state doesn't matter, the jobs do.
+IGNORE_SERVICES = {"flink-gtfs-processor"}
+CERT_MIN_DAYS = 14
+DISK_MAX_PCT = 85
+MEM_MIN_AVAILABLE_PCT = 10
+
+
+def get_json(url, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.load(r)
+
+
+def prom(query):
+    url = PROMETHEUS + "/api/v1/query?" + urllib.parse.urlencode({"query": query})
+    result = get_json(url)["data"]["result"]
+    return float(result[0]["value"][1]) if result else None
+
+
+def check_flink():
+    jobs = get_json(FLINK + "/jobs/overview")["jobs"]
+    running = [j["name"] for j in jobs if j["state"] == "RUNNING"]
+    ok = len(running) >= EXPECTED_FLINK_JOBS
+    return ok, f"{len(running)}/{EXPECTED_FLINK_JOBS} jobs running"
+
+
+def check_gtfs_feed():
+    events = prom("increase(gtfs_events_total[5m])")
+    failures = prom("increase(gtfs_fetch_failures_total[15m])") or 0
+    ok = events is not None and events > 0
+    return ok, f"{0 if events is None else int(events)} positions ingested in 5m, {int(failures)} fetch failures in 15m"
+
+
+def check_websocket_state():
+    tracked = prom("websocket_tracked_buses")
+    ok = tracked is not None and tracked >= 500
+    return ok, f"{0 if tracked is None else int(tracked)} buses tracked"
+
+
+def check_containers():
+    out = subprocess.run(
+        ["docker", "compose", "ps", "-a", "--format", "{{.Service}} {{.State}}"],
+        cwd=COMPOSE_DIR, capture_output=True, text=True, timeout=30, check=True,
+    ).stdout
+    down = []
+    for line in out.splitlines():
+        service, _, state = line.partition(" ")
+        if service and service not in IGNORE_SERVICES and state != "running":
+            down.append(f"{service}={state}")
+    return not down, ("all running" if not down else "not running: " + ", ".join(down))
+
+
+def check_cert():
+    out = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", CERT],
+                         capture_output=True, text=True, timeout=10, check=True).stdout
+    end = dt.datetime.strptime(out.strip().split("=", 1)[1], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+    days = (end - dt.datetime.now(dt.timezone.utc)).days
+    return days >= CERT_MIN_DAYS, f"expires in {days} days ({end:%Y-%m-%d})"
+
+
+def check_cert_timer():
+    state = subprocess.run(["systemctl", "is-active", "certbot-renew.timer"],
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+    return state == "active", f"certbot-renew.timer {state}"
+
+
+def check_disk():
+    u = shutil.disk_usage("/")
+    pct = round(100 * u.used / u.total)
+    return pct <= DISK_MAX_PCT, f"{pct}% used, {u.free // 2**30} GB free"
+
+
+def check_memory():
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":")
+            info[k] = int(v.split()[0])
+    pct = round(100 * info["MemAvailable"] / info["MemTotal"])
+    return pct >= MEM_MIN_AVAILABLE_PCT, f"{pct}% available"
+
+
+CHECKS = {
+    "flink_jobs": check_flink,
+    "gtfs_feed": check_gtfs_feed,
+    "live_bus_state": check_websocket_state,
+    "containers": check_containers,
+    "tls_cert": check_cert,
+    "cert_renewal_timer": check_cert_timer,
+    "disk": check_disk,
+    "memory": check_memory,
+}
+
+
+def main():
+    checks = {}
+    for name, fn in CHECKS.items():
+        try:
+            ok, detail = fn()
+        except Exception as e:  # a check that can't run counts as failing
+            ok, detail = False, f"check error: {type(e).__name__}: {e}"[:200]
+        checks[name] = {"ok": bool(ok), "detail": detail}
+
+    report = {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "ok": all(c["ok"] for c in checks.values()),
+        "checks": checks,
+    }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OUT))
+    with os.fdopen(fd, "w") as f:
+        json.dump(report, f, indent=2)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)  # atomic: nginx never serves a half-written file
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()

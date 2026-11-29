@@ -1,0 +1,34 @@
+# Checks the live bus tracker from outside every 15 minutes. A failed run makes
+# GitHub email the repo owner (default notification setting for Actions).
+# Covers: site up, TLS cert valid and not near expiry, server health checks
+# (/health.json: Flink jobs, GTFS feed, containers, cert renewal, disk, memory),
+# and the live WebSocket delivering fresh buses. A stale /health.json means the
+# server or its health timer has stopped.
+#
+# Note: GitHub pauses scheduled workflows in a repo with no commits for 60 days
+# (it emails a warning first); re-enable from the Actions tab.
+name: Monitor
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitor
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check bus tracker
+        run: node ops/monitor/check.mjs

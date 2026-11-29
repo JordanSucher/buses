@@ -57,3 +57,6 @@ frontend/ssl/
 # Local backups and OS junk
 *.bak-*
 .DS_Store
+
+# Generated health summary (served at /health.json)
+/health/

@@ -82,6 +82,7 @@ services:
     restart: always
     volumes:
       - ./frontend/ssl:/etc/ssl/certs
+      - ./health:/usr/share/nginx/health:ro
 
   analytics-api:
     build: ./services/analytics-api

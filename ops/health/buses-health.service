@@ -1,0 +1,7 @@
+[Unit]
+Description=Bus tracker health checks (writes /opt/buses_backend/health/health.json)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/buses_backend/ops/health/buses_health.py
