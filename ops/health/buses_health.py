@@ -13,6 +13,7 @@ Standard library only.
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,9 @@ OUTPUT_TOPICS = ["raw.transit.vehicle_metrics", "raw.transit.schedule_adherence"
 BACKUP_CONF = "/root/.config/buses-backup.env"
 BACKUP_STATE = "/var/lib/buses-backup/last_success"
 BACKUP_MAX_AGE_H = 36
+UPLOAD_CONF = "/root/.config/mapbox-upload.env"
+FRONTEND_CONFIG = os.path.join(COMPOSE_DIR, "frontend", "config.js")
+ROUTES_TILESET = "jsucher.1kf1do2m"
 
 EXPECTED_FLINK_JOBS = 3
 # One-shot job submitter; its container state doesn't matter, the jobs do.
@@ -131,6 +135,28 @@ def check_backup():
     return age_h <= BACKUP_MAX_AGE_H, f"last backup {age_h:.0f}h ago (snapshot {last.get('snapshot')})"
 
 
+def check_route_lines():
+    """The map draws route lines from a Mapbox tileset that the weekly schedule
+    refresh re-uploads. Alert if it lags the installed schedule (it once went
+    21 months stale, missing the Queens bus network redesign)."""
+    try:
+        with open(UPLOAD_CONF) as f:
+            if "CHANGE_ME" in f.read():
+                return True, f"not configured yet: add a Mapbox upload token to {UPLOAD_CONF}"
+    except FileNotFoundError:
+        return True, f"not configured yet: {UPLOAD_CONF} missing"
+    with open(FRONTEND_CONFIG) as f:
+        token = re.search(r"pk\.[A-Za-z0-9._-]+", f.read()).group(0)
+    req = urllib.request.Request(f"https://api.mapbox.com/v4/{ROUTES_TILESET}.json?access_token={token}",
+                                 headers={"Referer": "https://buses.jordansucher.com/"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        modified = dt.datetime.fromtimestamp(json.load(r)["modified"] / 1000, dt.timezone.utc)
+    with open(SCHEDULE) as f:
+        built = dt.datetime.fromisoformat(json.load(f)["built_at"])
+    lag_days = (built - modified).total_seconds() / 86400
+    return lag_days <= 2, f"map routes uploaded {modified:%Y-%m-%d}, schedule built {built:%Y-%m-%d}"
+
+
 def check_timers():
     states = {}
     for timer in ("certbot-renew.timer", "buses-schedule-refresh.timer", "buses-backup.timer"):
@@ -161,6 +187,7 @@ CHECKS = {
     "gtfs_feed": check_gtfs_feed,
     "pipeline_output": check_pipeline_output,
     "schedule_current": check_schedule_current,
+    "route_lines": check_route_lines,
     "live_bus_state": check_websocket_state,
     "containers": check_containers,
     "tls_cert": check_cert,

@@ -81,6 +81,14 @@ else
     log "WARNING: regenerating route colors/shapes failed; keeping previous map data"
 fi
 
+# The map's route lines are a Mapbox tileset; rebuild and re-upload it from the
+# same feeds. Best effort (needs /root/.config/mapbox-upload.env).
+if python3 ops/routes/build_route_lines.py && python3 ops/routes/upload_route_lines.py; then
+    log "Map route lines uploaded to Mapbox"
+else
+    log "WARNING: map route line upload failed; the map shows the previous routes"
+fi
+
 # The job loads the schedule once at startup: restart just that job. The
 # submitter resubmits only jobs that aren't running.
 jid=$(curl -s localhost:8081/jobs/overview | python3 -c 'import sys,json; print(next((j["jid"] for j in json.load(sys.stdin)["jobs"] if j["name"].endswith("schedule_adherence") and j["state"]=="RUNNING"), ""))')
