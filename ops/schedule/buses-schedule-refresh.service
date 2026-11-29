@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh MTA static bus schedule for schedule_adherence (if MTA published new feeds)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/buses_backend/ops/schedule/refresh_schedule.sh

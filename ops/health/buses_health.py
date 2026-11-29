@@ -24,6 +24,8 @@ OUT = os.path.join(COMPOSE_DIR, "health", "health.json")
 CERT = "/etc/letsencrypt/live/buses.jordansucher.com/fullchain.pem"
 PROMETHEUS = "http://127.0.0.1:9090"
 FLINK = "http://127.0.0.1:8081"
+SCHEDULE = os.path.join(COMPOSE_DIR, "analytics-static", "schedule.json")
+OUTPUT_TOPICS = ["raw.transit.vehicle_metrics", "raw.transit.schedule_adherence"]
 
 EXPECTED_FLINK_JOBS = 3
 # One-shot job submitter; its container state doesn't matter, the jobs do.
@@ -58,6 +60,29 @@ def check_gtfs_feed():
     return ok, f"{0 if events is None else int(events)} positions ingested in 5m, {int(failures)} fetch failures in 15m"
 
 
+def check_pipeline_output():
+    # Jobs can be RUNNING yet produce nothing: schedule_adherence matched no
+    # trips for ~20 months against a stale schedule. Check real output instead.
+    quiet = []
+    for topic in OUTPUT_TOPICS:
+        n = prom(f'increase(kafka_server_brokertopicmetrics_messagesin_total{{topic="{topic}"}}[30m])')
+        if not n:
+            quiet.append(topic.rsplit(".", 1)[-1])
+    return not quiet, ("all Flink output topics active in last 30m" if not quiet
+                       else "no output in 30m: " + ", ".join(quiet))
+
+
+def check_schedule_current():
+    with open(SCHEDULE) as f:
+        sched = json.load(f)
+    today = dt.date.today().strftime("%Y%m%d")
+    expired = [name for name, feed in sched["feeds"].items()
+               if feed.get("service_end") and feed["service_end"] < today]
+    ends = sorted(feed["service_end"] for feed in sched["feeds"].values() if feed.get("service_end"))
+    detail = f"built {sched['built_at'][:10]}, earliest feed ends {ends[0] if ends else '?'}"
+    return not expired, (detail if not expired else "expired feeds: " + ", ".join(expired))
+
+
 def check_websocket_state():
     tracked = prom("websocket_tracked_buses")
     ok = tracked is not None and tracked >= 500
@@ -85,10 +110,13 @@ def check_cert():
     return days >= CERT_MIN_DAYS, f"expires in {days} days ({end:%Y-%m-%d})"
 
 
-def check_cert_timer():
-    state = subprocess.run(["systemctl", "is-active", "certbot-renew.timer"],
-                           capture_output=True, text=True, timeout=10).stdout.strip()
-    return state == "active", f"certbot-renew.timer {state}"
+def check_timers():
+    states = {}
+    for timer in ("certbot-renew.timer", "buses-schedule-refresh.timer"):
+        states[timer] = subprocess.run(["systemctl", "is-active", timer],
+                                       capture_output=True, text=True, timeout=10).stdout.strip()
+    bad = [f"{t} {s}" for t, s in states.items() if s != "active"]
+    return not bad, ("cert renewal and schedule refresh timers active" if not bad else "; ".join(bad))
 
 
 def check_disk():
@@ -110,10 +138,12 @@ def check_memory():
 CHECKS = {
     "flink_jobs": check_flink,
     "gtfs_feed": check_gtfs_feed,
+    "pipeline_output": check_pipeline_output,
+    "schedule_current": check_schedule_current,
     "live_bus_state": check_websocket_state,
     "containers": check_containers,
     "tls_cert": check_cert,
-    "cert_renewal_timer": check_cert_timer,
+    "timers": check_timers,
     "disk": check_disk,
     "memory": check_memory,
 }

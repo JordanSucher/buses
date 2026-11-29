@@ -20,3 +20,25 @@ Runtime data stays on the server: `db-data/`, `grafana-data/`, `prometheus-data/
 Grafana and Metabase are served at `/grafana/` and `/metabase/`. Everything else listens only on localhost: Kafka UI (8080), the Flink dashboard (8081), Prometheus (9090), cadvisor (8082), and the data/WebSocket/API services (8000–8002), which nginx serves on 443 at `/data/`, `/ws` and `/api/`, so reach them through an SSH tunnel:
 
     ssh -L 8080:localhost:8080 -L 8081:localhost:8081 -L 9090:localhost:9090 <server>
+
+## Static schedule (schedule adherence)
+
+The `schedule_adherence` Flink job matches live trips against MTA's static bus
+schedule in `analytics-static/partitioned/` (built by
+`services/real-time-analytics-flink/tools/build_schedule.py`). MTA changes trip
+IDs with every schedule change, so a stale copy silently matches nothing.
+
+`ops/schedule/refresh_schedule.sh` (weekly via `buses-schedule-refresh.timer`)
+rebuilds it when MTA publishes new feeds, refuses to swap unless >=80% of live
+trips match, refreshes the map's route colors/shapes, and restarts only that
+job. Run it by hand with `--force`.
+
+`agg_metrics.hour` holds New York local time (labelled UTC), consistent with all
+historical rows.
+
+## Monitoring
+
+`ops/health/buses_health.py` (every 2 min) writes `/health.json`; the GitHub
+Actions workflow `.github/workflows/monitor.yml` checks it and the live site
+every 15 min and fails (emailing the repo owner) on any problem, including
+Flink jobs that run but produce no output, or an expired schedule.
