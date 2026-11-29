@@ -5,4 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# systemd services have no $HOME; give restic a persistent local cache.
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
 ExecStart=/opt/buses_backend/ops/backup/backup.sh
