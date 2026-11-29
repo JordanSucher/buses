@@ -11,7 +11,10 @@ name: Monitor
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Every 15 min, offset from :00/:15/:30/:45. GitHub delays or drops
+    # scheduled runs at round minutes when its scheduler is busy; with "*/15"
+    # no scheduled run fired at all in the first 70+ minutes.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
