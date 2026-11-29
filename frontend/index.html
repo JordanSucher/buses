@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css"/>
     <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
     <script src="./js/leaflet.rotatedMarker.js"></script>
+    <script src="./config.js"></script>
     <link rel="preconnect" href="https://api.mapbox.com" crossorigin/>
     <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css"/>
     <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js"></script>
@@ -196,7 +197,8 @@
         // Basemap rendered in the browser with Mapbox GL JS (same engine as Studio).
         // Mapbox's server-side raster tiles drop the custom bus-routes layer from
         // this Standard-based style, so raster L.tileLayer tiles show no routes.
-        var MAPBOX_TOKEN = 'YOUR_MAPBOX_PUBLIC_TOKEN';
+        // Set in config.js (gitignored; see config.example.js).
+        var MAPBOX_TOKEN = window.MAPBOX_TOKEN;
         var STYLE_URL = 'https://api.mapbox.com/styles/v1/jsucher/clviopqwy03a301phb7jb8t4x?access_token=' + MAPBOX_TOKEN;
 
         // Load the style JSON ourselves and drop two things a flat 2D map doesn't use:

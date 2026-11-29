@@ -7,7 +7,7 @@ Real-time NYC bus tracker: GTFS-realtime feed → Kafka → Flink analytics → 
 1. `cp .env.example .env` and set the passwords.
 2. In `init.sql`, replace `CHANGE_ME` with `GRAFANA_DB_PASSWORD` / `METABASE_DB_PASSWORD` (only used when the database is first created).
 3. Create `services/gtfs-consumer/.env` with `GTFS_FEED_URL`, `GTFS_API_KEY`, `KAFKA_BROKER`, `KAFKA_TOPIC`, `POLL_INTERVAL`.
-4. In `frontend/index.html`, replace `YOUR_MAPBOX_PUBLIC_TOKEN` with a URL-restricted Mapbox public (`pk.`) token.
+4. `cp frontend/config.example.js frontend/config.js` and set a URL-restricted Mapbox public (`pk.`) token.
 5. Put the TLS cert and key at `frontend/ssl/nginx.crt` and `frontend/ssl/nginx.key`.
 6. `docker compose up -d`
 
@@ -47,3 +47,14 @@ Flink jobs that run but produce no output, or an expired schedule.
 
 Nightly encrypted off-site backups with restic (database dump + server config):
 see `ops/backup/README.md` for setup and restore.
+
+## Deploying
+
+The server's `/opt/buses_backend` is a git checkout of `main`. To deploy, push
+to `main`, then:
+
+    ssh root@116.203.117.83 /opt/buses_backend/ops/deploy.sh
+
+It fast-forwards, rebuilds/restarts only what the changed files need (and
+resubmits only changed Flink jobs), then runs the health check. `--dry-run`
+shows what it would do. It refuses to run if files were edited on the server.

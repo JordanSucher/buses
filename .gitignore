@@ -60,3 +60,6 @@ frontend/ssl/
 
 # Generated health summary (served at /health.json)
 /health/
+
+# Frontend runtime config (Mapbox token); see frontend/config.example.js
+frontend/config.js
