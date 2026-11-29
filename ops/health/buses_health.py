@@ -26,6 +26,9 @@ PROMETHEUS = "http://127.0.0.1:9090"
 FLINK = "http://127.0.0.1:8081"
 SCHEDULE = os.path.join(COMPOSE_DIR, "analytics-static", "schedule.json")
 OUTPUT_TOPICS = ["raw.transit.vehicle_metrics", "raw.transit.schedule_adherence"]
+BACKUP_CONF = "/root/.config/buses-backup.env"
+BACKUP_STATE = "/var/lib/buses-backup/last_success"
+BACKUP_MAX_AGE_H = 36
 
 EXPECTED_FLINK_JOBS = 3
 # One-shot job submitter; its container state doesn't matter, the jobs do.
@@ -110,13 +113,31 @@ def check_cert():
     return days >= CERT_MIN_DAYS, f"expires in {days} days ({end:%Y-%m-%d})"
 
 
+def check_backup():
+    try:
+        with open(BACKUP_CONF) as f:
+            configured = "CHANGE_ME" not in f.read()
+    except FileNotFoundError:
+        configured = False
+    if not configured:
+        # Not an alert yet (would email every 15 min until set up), but visible.
+        return True, f"not configured yet: add bucket credentials to {BACKUP_CONF}"
+    try:
+        with open(BACKUP_STATE) as f:
+            last = json.load(f)
+    except FileNotFoundError:
+        return False, "configured, but no successful backup yet"
+    age_h = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last["at"])).total_seconds() / 3600
+    return age_h <= BACKUP_MAX_AGE_H, f"last backup {age_h:.0f}h ago (snapshot {last.get('snapshot')})"
+
+
 def check_timers():
     states = {}
-    for timer in ("certbot-renew.timer", "buses-schedule-refresh.timer"):
+    for timer in ("certbot-renew.timer", "buses-schedule-refresh.timer", "buses-backup.timer"):
         states[timer] = subprocess.run(["systemctl", "is-active", timer],
                                        capture_output=True, text=True, timeout=10).stdout.strip()
     bad = [f"{t} {s}" for t, s in states.items() if s != "active"]
-    return not bad, ("cert renewal and schedule refresh timers active" if not bad else "; ".join(bad))
+    return not bad, ("cert renewal, schedule refresh and backup timers active" if not bad else "; ".join(bad))
 
 
 def check_disk():
@@ -144,6 +165,7 @@ CHECKS = {
     "containers": check_containers,
     "tls_cert": check_cert,
     "timers": check_timers,
+    "backup": check_backup,
     "disk": check_disk,
     "memory": check_memory,
 }

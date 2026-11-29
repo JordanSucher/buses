@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the bus tracker backup nightly
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

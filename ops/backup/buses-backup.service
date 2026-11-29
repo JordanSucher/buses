@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly encrypted off-site backup of the bus tracker (restic)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/buses_backend/ops/backup/backup.sh

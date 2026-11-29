@@ -42,3 +42,8 @@ historical rows.
 Actions workflow `.github/workflows/monitor.yml` checks it and the live site
 every 15 min and fails (emailing the repo owner) on any problem, including
 Flink jobs that run but produce no output, or an expired schedule.
+
+## Backups
+
+Nightly encrypted off-site backups with restic (database dump + server config):
+see `ops/backup/README.md` for setup and restore.
