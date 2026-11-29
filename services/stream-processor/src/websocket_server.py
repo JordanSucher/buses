@@ -159,15 +159,29 @@ async def process_messages():
             print(f"❌ Removed {len(disconnected_clients)} disconnected WebSocket clients ({len(connected_clients)} remaining)")
 
 
-def make_consumer():
+def connect_consumer():
     """Single-instance consumer: no consumer group, starts REPLAY_SECONDS back so the
-    snapshot (positions + velocities) is warm within seconds of a restart."""
-    consumer = KafkaConsumer(
-        bootstrap_servers="kafka:9092",
-        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-        enable_auto_commit=False,
-    )
-    partitions = consumer.partitions_for_topic(TOPIC) or set()
+    snapshot (positions + velocities) is warm within seconds of a restart.
+
+    After a reboot Kafka may still be starting. Then either KafkaConsumer() raises
+    or partitions_for_topic() returns nothing; assigning zero partitions would
+    leave this consumer idle forever (0 buses on the map). Retry until ready."""
+    while True:
+        try:
+            consumer = KafkaConsumer(
+                bootstrap_servers="kafka:9092",
+                value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+                enable_auto_commit=False,
+            )
+            partitions = consumer.partitions_for_topic(TOPIC)
+            if partitions:
+                break
+            consumer.close()
+        except Exception as e:
+            print(f"⏳ Kafka not ready ({type(e).__name__}); retrying", flush=True)
+        print(f"⏳ Waiting for Kafka topic {TOPIC}...", flush=True)
+        time.sleep(5)
+
     tps = [TopicPartition(TOPIC, p) for p in partitions]
     consumer.assign(tps)
     start_ms = int((time.time() - REPLAY_SECONDS) * 1000)
@@ -178,16 +192,22 @@ def make_consumer():
             consumer.seek(tp, found.offset)
         else:
             consumer.seek_to_end(tp)
-    print(f"📼 Replaying last {REPLAY_SECONDS}s from {len(tps)} partition(s)")
+    print(f"📼 Replaying last {REPLAY_SECONDS}s from {len(tps)} partition(s)", flush=True)
     return consumer
 
 
 def kafka_listener(loop):
-    """Reads messages from Kafka and pushes them to an asyncio queue"""
+    """Reads messages from Kafka and pushes them to an asyncio queue. If the
+    connection breaks, reconnect instead of letting the thread die silently."""
     asyncio.set_event_loop(loop)
-    for message in make_consumer():
-        asyncio.run_coroutine_threadsafe(message_queue.put(message.value), loop)
-        websocket_message_queue_size.inc()
+    while True:
+        try:
+            for message in connect_consumer():
+                asyncio.run_coroutine_threadsafe(message_queue.put(message.value), loop)
+                websocket_message_queue_size.inc()
+        except Exception as e:
+            print(f"⚠️ Kafka listener error ({type(e).__name__}: {e}); reconnecting", flush=True)
+            time.sleep(5)
 
 
 @app.on_event("startup")

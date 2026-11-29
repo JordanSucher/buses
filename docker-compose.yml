@@ -86,6 +86,7 @@ services:
 
   analytics-api:
     build: ./services/analytics-api
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8002:8000"
     environment:
@@ -164,6 +165,10 @@ services:
 
   flink-gtfs-processor:
     build: ./services/real-time-analytics-flink
+    # Submits only the Flink jobs that aren't already running (no duplicates),
+    # and resubmits them after a reboot or cluster restart.
+    command: ["sh", "/opt/flink_job/submit_jobs.sh"]
+    restart: unless-stopped
     depends_on:
       - flink-jobmanager
       - kafka
@@ -229,6 +234,7 @@ services:
       - default
 
   db:
+    restart: unless-stopped
     networks:
       - db
     image: postgres:17
