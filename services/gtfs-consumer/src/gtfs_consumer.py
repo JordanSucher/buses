@@ -32,6 +32,9 @@ gtfs_fetch_failures_total = Counter("gtfs_fetch_failures_total", "Total number o
 # Counter for Kafka produce failures
 gtfs_kafka_produce_failures_total = Counter("gtfs_kafka_produce_failures_total", "Total number of failed Kafka message publishes")
 
+# Counter for positions skipped because the vehicle hasn't reported since the last poll
+gtfs_unchanged_skipped_total = Counter("gtfs_unchanged_skipped_total", "Vehicle positions skipped because their timestamp had not changed")
+
 # Start the Prometheus metrics server on port 8003
 start_http_server(8003)
 
@@ -78,6 +81,11 @@ class GTFSConsumer:
         
         # Set up Kafka producer
         self.producer = KafkaProducerWrapper(self.config.kafka_broker, self.config.kafka_topic)
+
+        # The MTA feed only refreshes about every 30s, but we poll every few
+        # seconds; ~70% of vehicles are unchanged between polls. Remember each
+        # vehicle's last report time and only publish new positions.
+        self.last_timestamp = {}
 
     def fetch_feed(self) -> FeedMessage:
         """Fetch and parse GTFS realtime feed"""
@@ -130,6 +138,11 @@ class GTFSConsumer:
 
                # if not self.should_send_trip(vehicle.trip.trip_id, 30):
                #     continue # Sample x% of trips for debugging
+
+                if self.last_timestamp.get(vehicle.vehicle.id) == vehicle.timestamp:
+                    gtfs_unchanged_skipped_total.inc()
+                    continue
+                self.last_timestamp[vehicle.vehicle.id] = vehicle.timestamp
 
                 start_time = time.time()
 
