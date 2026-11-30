@@ -38,6 +38,12 @@ its `hour` column holds New York local time labelled UTC.
 
 ## Monitoring
 
+Healthchecks.io dead-man's switch: after every 2-minute health check the
+server pings the check in `/root/.config/healthchecks.env` (a `/fail` ping
+with the failing checks if anything is wrong). If pings stop or fail,
+Healthchecks.io emails the owner. This is the alert that fires when the whole
+server is down; GitHub's scheduled workflows have proved unreliable.
+
 `ops/health/buses_health.py` (every 2 min) writes `/health.json`; the GitHub
 Actions workflow `.github/workflows/monitor.yml` checks it and the live site
 every 15 min and fails (emailing the repo owner) on any problem, including

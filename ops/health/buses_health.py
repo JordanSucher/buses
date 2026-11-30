@@ -29,6 +29,7 @@ BACKUP_CONF = "/root/.config/buses-backup.env"
 BACKUP_STATE = "/var/lib/buses-backup/last_success"
 BACKUP_MAX_AGE_H = 36
 UPLOAD_CONF = "/root/.config/mapbox-upload.env"
+HC_CONF = "/root/.config/healthchecks.env"
 FRONTEND_CONFIG = os.path.join(COMPOSE_DIR, "frontend", "config.js")
 ROUTES_TILESET = "jsucher.1kf1do2m"
 
@@ -189,6 +190,27 @@ CHECKS = {
 }
 
 
+def ping_healthchecks(report):
+    """Dead-man's switch: ping Healthchecks.io after every run. If pings stop
+    (server, network or this timer down) or report failure, it emails the
+    owner. Best effort: never let the ping break the health check itself."""
+    try:
+        with open(HC_CONF) as f:
+            url = next((l.split("=", 1)[1].strip() for l in f
+                        if l.startswith("HC_PING_URL=") and "CHANGE_ME" not in l), "")
+    except FileNotFoundError:
+        return
+    if not url.startswith("https://"):
+        return
+    failing = [f"{k}: {v['detail']}" for k, v in report["checks"].items() if not v["ok"]]
+    body = ("\n".join(failing) if failing else "all checks ok").encode()[:10000]
+    try:
+        urllib.request.urlopen(urllib.request.Request(url.rstrip("/") + ("/fail" if failing else ""),
+                                                      data=body, method="POST"), timeout=10).read()
+    except Exception as e:
+        print(f"healthchecks ping failed: {e}")
+
+
 def main():
     checks = {}
     for name, fn in CHECKS.items():
@@ -210,6 +232,7 @@ def main():
     os.chmod(tmp, 0o644)
     os.replace(tmp, OUT)  # atomic: nginx never serves a half-written file
     print(json.dumps(report))
+    ping_healthchecks(report)
 
 
 if __name__ == "__main__":
