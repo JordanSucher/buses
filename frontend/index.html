@@ -114,10 +114,13 @@
     <script>
         
 
+        // Opens at street level, where bus stops show (STOPS_MINZOOM below).
+        var DEFAULT_ZOOM = 15;
+
         // Initialize the map centered around NYC
         var map = L.map('map', {
             center: [40.6828, -73.9660], // NYC coordinates
-            zoom: 13,
+            zoom: DEFAULT_ZOOM,
             crs: L.CRS.EPSG3857 // Explicitly set the CRS to Web Mercator
         });
 
@@ -151,12 +154,12 @@
 	    
 	    if (isInNYC) {
 		// User is in NYC, use their actual location
-		map.setView([lat, lng], 15);
+		map.setView([lat, lng], DEFAULT_ZOOM);
 		locMarker.setLatLng([lat, lng]).addTo(map);
 	    } else {
 		// User is outside NYC, fall back to default NYC location
 		console.log("User location outside NYC, using default location");
-		map.setView([40.6828, -73.9660], 13);
+		map.setView([40.6828, -73.9660], DEFAULT_ZOOM);
 		// Optionally don't show the location marker since it's not their actual location
 		// Or show it at the default location:
 		// locMarker.setLatLng([40.6828, -73.9660]).addTo(map);
@@ -167,7 +170,7 @@
 	function handleLocationError(error) {
 	    console.log("Location error:", error.message);
 	    // Fall back to NYC
-	    map.setView([40.6828, -73.9660], 13);
+	    map.setView([40.6828, -73.9660], DEFAULT_ZOOM);
 	    
 	    // Optionally show error to user based on specific error
 	    switch(error.code) {
@@ -361,7 +364,7 @@
 
         // Stops appear from street-level zoom; the layer (~13,500 stops) is only
         // downloaded the first time you zoom in that far, to keep page load light.
-        var STOPS_MINZOOM = 14.5, stopsLoaded = false;
+        var STOPS_MINZOOM = 14, stopsLoaded = false;   // GL zoom (= Leaflet zoom - 1)
         function loadStops() {
             if (stopsLoaded || !glMap || map.getZoom() < STOPS_MINZOOM - 0.5) return;
             stopsLoaded = true;
@@ -369,7 +372,7 @@
             glMap.addLayer({
                 id: "stops", type: "circle", source: "stops", minzoom: STOPS_MINZOOM,
                 paint: {
-                    "circle-radius": ["interpolate", ["linear"], ["zoom"], 14.5, 2.5, 17, 5],
+                    "circle-radius": ["interpolate", ["linear"], ["zoom"], 14, 2.5, 17, 5],
                     "circle-color": "#ffffff", "circle-stroke-color": "#4a4a4a", "circle-stroke-width": 1.2
                 }
             }, glMap.getLayer("route-highlight") ? "route-highlight" : "buses");
