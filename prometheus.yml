@@ -3,9 +3,6 @@ global:
   evaluation_interval: 15s
 
 scrape_configs:
-  - job_name: 'flink'
-    static_configs:
-      - targets: ['flink-jobmanager:9249', 'flink-taskmanager:9250']
   - job_name: 'node'
     static_configs:
       - targets: ['116.203.117.83:9100']

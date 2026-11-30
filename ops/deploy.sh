@@ -45,15 +45,8 @@ has '^services/stream-processor/src/'                      && restart+=(websocke
 has '^services/gtfs-consumer/(Dockerfile|requirements)'    && build+=(gtfs-consumer)
 has '^services/gtfs-consumer/src/'                         && restart+=(gtfs-consumer)
 has '^prometheus\.yml$'                                    && restart+=(prometheus)
-has '^(flink-custom|kafka-custom|jmx_exporter)/|^services/real-time-analytics-flink/Dockerfile' \
-    && notes+=("Flink/Kafka image files changed: rebuild those services by hand when convenient (stateful).")
-
-# Flink jobs load their code at submission: resubmit only the changed jobs.
-cancel=()
-has '^services/real-time-analytics-flink/src/flink_schedule_job\.py$'   && cancel+=(schedule_adherence)
-has '^services/real-time-analytics-flink/src/flink_analytics\.py$'      && cancel+=(processed_metrics)
-has '^services/real-time-analytics-flink/src/flink_batch_analytics\.py$' && cancel+=(agg_metrics)
-has '^services/real-time-analytics-flink/(submit_jobs\.sh|src/main\.py)$' && restart+=(flink-gtfs-processor)
+has '^(kafka-custom|jmx_exporter)/' \
+    && notes+=("Kafka image files changed: rebuild kafka by hand when convenient (stateful).")
 
 # systemd units shipped in ops/
 units=$(grep -E '^ops/.+\.(service|timer)$' <<<"$changed" || true)
@@ -61,15 +54,10 @@ units=$(grep -E '^ops/.+\.(service|timer)$' <<<"$changed" || true)
 [ ${#build[@]} -gt 0 ] && { log "Rebuilding: ${build[*]}"; run docker compose build -q "${build[@]}"; }
 if [ "$compose_up" = 1 ]; then
     log "docker-compose.yml changed: applying to all services"
-    run docker compose up -d --no-build
+    run docker compose up -d --no-build --remove-orphans   # also stops services removed from compose
 elif [ ${#build[@]} -gt 0 ]; then
     run docker compose up -d --no-build --no-deps "${build[@]}"
 fi
-for job in "${cancel[@]}"; do
-    jid=$(curl -s localhost:8081/jobs/overview | python3 -c "import sys,json; print(next((j['jid'] for j in json.load(sys.stdin)['jobs'] if j['name'].endswith('$job') and j['state']=='RUNNING'), ''))")
-    [ -n "$jid" ] && { log "Cancelling Flink job $job to resubmit new code"; run curl -s -X PATCH "localhost:8081/jobs/$jid?mode=cancel" -o /dev/null; }
-done
-[ ${#cancel[@]} -gt 0 ] && restart+=(flink-gtfs-processor)
 if [ ${#restart[@]} -gt 0 ]; then
     uniq_restart=$(printf '%s\n' "${restart[@]}" | sort -u | tr '\n' ' ')
     log "Restarting: $uniq_restart"; run docker compose restart $uniq_restart

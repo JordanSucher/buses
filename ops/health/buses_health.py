@@ -24,9 +24,7 @@ COMPOSE_DIR = "/opt/buses_backend"
 OUT = os.path.join(COMPOSE_DIR, "health", "health.json")
 CERT = "/etc/letsencrypt/live/buses.jordansucher.com/fullchain.pem"
 PROMETHEUS = "http://127.0.0.1:9090"
-FLINK = "http://127.0.0.1:8081"
 SCHEDULE = os.path.join(COMPOSE_DIR, "analytics-static", "schedule.json")
-OUTPUT_TOPICS = ["raw.transit.vehicle_metrics", "raw.transit.schedule_adherence"]
 BACKUP_CONF = "/root/.config/buses-backup.env"
 BACKUP_STATE = "/var/lib/buses-backup/last_success"
 BACKUP_MAX_AGE_H = 36
@@ -34,9 +32,7 @@ UPLOAD_CONF = "/root/.config/mapbox-upload.env"
 FRONTEND_CONFIG = os.path.join(COMPOSE_DIR, "frontend", "config.js")
 ROUTES_TILESET = "jsucher.1kf1do2m"
 
-EXPECTED_FLINK_JOBS = 3
-# One-shot job submitter; its container state doesn't matter, the jobs do.
-IGNORE_SERVICES = {"flink-gtfs-processor"}
+IGNORE_SERVICES = set()
 CERT_MIN_DAYS = 14
 DISK_MAX_PCT = 85
 MEM_MIN_AVAILABLE_PCT = 10
@@ -53,30 +49,11 @@ def prom(query):
     return float(result[0]["value"][1]) if result else None
 
 
-def check_flink():
-    jobs = get_json(FLINK + "/jobs/overview")["jobs"]
-    running = [j["name"] for j in jobs if j["state"] == "RUNNING"]
-    ok = len(running) >= EXPECTED_FLINK_JOBS
-    return ok, f"{len(running)}/{EXPECTED_FLINK_JOBS} jobs running"
-
-
 def check_gtfs_feed():
     events = prom("increase(gtfs_events_total[5m])")
     failures = prom("increase(gtfs_fetch_failures_total[15m])") or 0
     ok = events is not None and events > 0
     return ok, f"{0 if events is None else int(events)} positions ingested in 5m, {int(failures)} fetch failures in 15m"
-
-
-def check_pipeline_output():
-    # Jobs can be RUNNING yet produce nothing: schedule_adherence matched no
-    # trips for ~20 months against a stale schedule. Check real output instead.
-    quiet = []
-    for topic in OUTPUT_TOPICS:
-        n = prom(f'increase(kafka_server_brokertopicmetrics_messagesin_total{{topic="{topic}"}}[30m])')
-        if not n:
-            quiet.append(topic.rsplit(".", 1)[-1])
-    return not quiet, ("all Flink output topics active in last 30m" if not quiet
-                       else "no output in 30m: " + ", ".join(quiet))
 
 
 def check_schedule_current():
@@ -198,9 +175,7 @@ def check_memory():
 
 
 CHECKS = {
-    "flink_jobs": check_flink,
     "gtfs_feed": check_gtfs_feed,
-    "pipeline_output": check_pipeline_output,
     "schedule_current": check_schedule_current,
     "route_lines": check_route_lines,
     "stop_events": check_stop_events,

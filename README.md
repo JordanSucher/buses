@@ -1,6 +1,6 @@
 # buses
 
-Real-time NYC bus tracker: GTFS-realtime feed → Kafka → Flink analytics → Postgres, with a Leaflet map frontend, WebSocket stream, analytics API, and Grafana/Metabase/Prometheus monitoring. Deployed with Docker Compose.
+Real-time NYC bus tracker: GTFS-realtime feed → Kafka → stop-events service → Postgres, with a Leaflet map frontend, WebSocket stream, analytics API, and Grafana/Metabase/Prometheus monitoring. Deployed with Docker Compose.
 
 ## Setup
 
@@ -17,31 +17,31 @@ Runtime data stays on the server: `db-data/`, `grafana-data/`, `prometheus-data/
 
 ## Admin tools
 
-Grafana and Metabase are served at `/grafana/` and `/metabase/`. Everything else listens only on localhost: Kafka UI (8080), the Flink dashboard (8081), Prometheus (9090), cadvisor (8082), and the data/WebSocket/API services (8000–8002), which nginx serves on 443 at `/data/`, `/ws` and `/api/`, so reach them through an SSH tunnel:
+Grafana and Metabase are served at `/grafana/` and `/metabase/`. Everything else listens only on localhost: Kafka UI (8080), Prometheus (9090), cadvisor (8082), and the data/WebSocket/API services (8000–8002), which nginx serves on 443 at `/data/`, `/ws` and `/api/`, so reach them through an SSH tunnel:
 
-    ssh -L 8080:localhost:8080 -L 8081:localhost:8081 -L 9090:localhost:9090 <server>
+    ssh -L 8080:localhost:8080 -L 9090:localhost:9090 <server>
 
-## Static schedule (schedule adherence)
+## Static schedule
 
-The `schedule_adherence` Flink job matches live trips against MTA's static bus
-schedule in `analytics-static/partitioned/` (built by
-`services/real-time-analytics-flink/tools/build_schedule.py`). MTA changes trip
-IDs with every schedule change, so a stale copy silently matches nothing.
+The stop-events service (bus stats) and the map's route-following use MTA's
+static bus schedule: `analytics-static/schedule.sqlite` and `gtfs-routes/`,
+built by `ops/schedule/build_schedule.py`. MTA changes trip IDs with every
+schedule change, so a stale copy silently matches nothing.
 
 `ops/schedule/refresh_schedule.sh` (weekly via `buses-schedule-refresh.timer`)
-rebuilds it when MTA publishes new feeds, refuses to swap unless >=80% of live
-trips match, refreshes the map's route colors/shapes, and restarts only that
-job. Run it by hand with `--force`.
+rebuilds them when MTA publishes new feeds, refuses to swap unless >=80% of
+live trips match, refreshes the map's route colors/shapes and Mapbox route
+lines, and restarts the services that load them. Run it by hand with `--force`.
 
-`agg_metrics.hour` holds New York local time (labelled UTC), consistent with all
-historical rows.
+The `agg_metrics` table is the archive of the old (Flink-based, 2025) stats;
+its `hour` column holds New York local time labelled UTC.
 
 ## Monitoring
 
 `ops/health/buses_health.py` (every 2 min) writes `/health.json`; the GitHub
 Actions workflow `.github/workflows/monitor.yml` checks it and the live site
 every 15 min and fails (emailing the repo owner) on any problem, including
-Flink jobs that run but produce no output, or an expired schedule.
+stop events not arriving, or an expired schedule.
 
 ## Backups
 
@@ -55,6 +55,5 @@ to `main`, then:
 
     ssh root@116.203.117.83 /opt/buses_backend/ops/deploy.sh
 
-It fast-forwards, rebuilds/restarts only what the changed files need (and
-resubmits only changed Flink jobs), then runs the health check. `--dry-run`
+It fast-forwards, rebuilds/restarts only what the changed files need, then runs the health check. `--dry-run`
 shows what it would do. It refuses to run if files were edited on the server.

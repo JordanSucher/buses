@@ -1,7 +1,7 @@
 # Checks the live bus tracker from outside every 15 minutes. A failed run makes
 # GitHub email the repo owner (default notification setting for Actions).
 # Covers: site up, TLS cert valid and not near expiry, server health checks
-# (/health.json: Flink jobs, GTFS feed, containers, cert renewal, disk, memory),
+# (/health.json: stop events, GTFS feed, containers, cert renewal, disk, memory),
 # and the live WebSocket delivering fresh buses. A stale /health.json means the
 # server or its health timer has stopped.
 #

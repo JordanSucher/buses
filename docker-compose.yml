@@ -106,7 +106,7 @@ services:
 
   stop-events:
     # When each bus passes each stop: delay, headway, speed -> Postgres
-    # (stop_events, stats_route_hour). Replaces the Flink adherence logic for stats.
+    # (stop_events, stats_route_hour). Replaced the old Flink stats jobs.
     build: ./services/stop-events
     restart: unless-stopped
     <<: *default-logging
@@ -135,74 +135,6 @@ services:
     volumes:
       - ./frontend/ssl:/etc/ssl/certs  # Mount the same SSL certs
 
-
-  flink-jobmanager:
-    build: ./flink-custom
-    restart: unless-stopped
-    hostname: jobmanager
-    command: jobmanager
-    ports:
-      - "127.0.0.1:8081:8081"  # Flink Web UI
-    environment:
-      - JOB_MANAGER_RPC_ADDRESS=jobmanager
-      - |
-        FLINK_PROPERTIES=
-        metrics.reporters: prom
-        metrics.reporter.prom.jobName: flink
-        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
-        metrics.reporter.prom.port: 9249
-        metrics.reporter.prom.interval: 10 SECONDS
-
-    volumes:
-      - ./analytics-static:/opt/flink/static-data
-      # Shared so the JobManager can delete old checkpoints the TaskManager wrote
-      - flink-checkpoints:/opt/flink/checkpoints
-
-  flink-taskmanager:
-    build: ./flink-custom
-    restart: unless-stopped
-    networks:
-      - db
-      - default
-    depends_on:
-      - flink-jobmanager
-    command: taskmanager
-    environment:
-      - JOB_MANAGER_RPC_ADDRESS=jobmanager
-      - |
-        FLINK_PROPERTIES=
-        taskmanager.memory.process.size: 4500m
-        taskmanager.memory.task.heap.size: 2g
-        taskmanager.memory.managed.size: 1g
-        taskmanager.numberOfTaskSlots: 3
-        metrics.reporters: prom 
-        metrics.reporter.prom.jobName: flink
-        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
-        metrics.reporter.prom.port: 9250
-        metrics.reporter.prom.interval: 10 SECONDS
-    volumes:
-      - ./analytics-static:/opt/flink/static-data
-      # Shared so the JobManager can delete old checkpoints the TaskManager wrote
-      - flink-checkpoints:/opt/flink/checkpoints
-
-  flink-gtfs-processor:
-    build: ./services/real-time-analytics-flink
-    # Submits only the Flink jobs that aren't already running (no duplicates),
-    # and resubmits them after a reboot or cluster restart.
-    command: ["sh", "/opt/flink_job/submit_jobs.sh"]
-    restart: unless-stopped
-    depends_on:
-      - flink-jobmanager
-      - kafka
-    environment:
-      - KAFKA_BROKER=kafka:9092
-      - INPUT_TOPIC=raw.transit.vehicle_positions
-      - OUTPUT_TOPIC=processed.gtfs.metrics
-      - FLINK_MASTER=flink-jobmanager:8081
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-    volumes:
-      - ./services/real-time-analytics-flink:/opt/flink_job
-      - ./analytics-static:/opt/flink/static-data
 
   prometheus:
     image: prom/prometheus:latest
@@ -296,6 +228,3 @@ networks:
     internal: true
   default:
     driver: bridge
-
-volumes:
-  flink-checkpoints:

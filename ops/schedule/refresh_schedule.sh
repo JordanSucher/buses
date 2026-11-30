@@ -1,18 +1,18 @@
 #!/bin/bash
-# Refresh the static MTA bus schedule used by the schedule_adherence Flink job.
+# Refresh the static MTA bus schedule the tracker uses.
 #
 # MTA changes trip IDs with every schedule change (~quarterly). A stale copy
-# silently matches no live trips, so schedule adherence and agg_metrics stop
-# producing anything (it went unnoticed from early 2025 to late 2026).
+# silently matches no live trips: stop events, route-following on the map and
+# the stats all depend on it (it once went unnoticed for ~20 months).
 #
 # Run weekly by buses-schedule-refresh.timer, or by hand:
 #   /opt/buses_backend/ops/schedule/refresh_schedule.sh [--force]
 #
 # 1. Skip unless MTA has published newer feeds than the ones in use (or --force).
-# 2. Build the new dataset next to the live one (tools/build_schedule.py).
-# 3. Refuse to swap unless >= MIN_MATCH_PCT of live trips match it.
-# 4. Swap it in (previous copy kept as partitioned.prev), refresh the route
-#    colors/shapes served to the map, restart only the schedule_adherence job.
+# 2. Build the new data next to the live data (ops/schedule/build_schedule.py).
+# 3. Refuse to swap unless >= MIN_MATCH_PCT of live trips are in it.
+# 4. Swap it in (previous copy kept as *.prev), refresh the map's route
+#    colors/shapes and Mapbox route lines, restart the services that load it.
 set -euo pipefail
 cd /opt/buses_backend
 STATIC=analytics-static
@@ -32,8 +32,8 @@ if [ "${1:-}" != "--force" ] && [ -f "$STATIC/schedule.json" ]; then
 fi
 
 # 2. Build next to the live data.
-log "Building new schedule dataset"
-docker compose exec -T flink-gtfs-processor python -u tools/build_schedule.py
+log "Building new schedule data"
+python3 ops/schedule/build_schedule.py "$STATIC"
 
 # 3. Validate against trips running right now.
 log "Validating against the live feed"
@@ -47,30 +47,31 @@ f = FeedMessage(); f.ParseFromString(requests.get(url, timeout=30).content)
 ids = sorted({e.vehicle.trip.trip_id for e in f.entity if e.HasField("vehicle") and e.vehicle.trip.trip_id})
 open("/tmp/live_trips.txt", "w").write("\n".join(ids))'
 docker compose cp gtfs-consumer:/tmp/live_trips.txt /tmp/live_trips.txt >/dev/null
-docker compose cp /tmp/live_trips.txt flink-gtfs-processor:/tmp/live_trips.txt >/dev/null
-pct=$(docker compose exec -T flink-gtfs-processor python -c '
-import pyarrow.dataset as ds
+pct=$(python3 - "$STATIC/schedule.new.sqlite" <<'EOF'
+import sqlite3, sys
 live = set(open("/tmp/live_trips.txt").read().split())
-trips = set(ds.dataset("/opt/flink/static-data/partitioned.new", format="parquet", partitioning="hive").to_table(columns=["trip_id"]).column("trip_id").unique().to_pylist())
-print(round(100 * len(live & trips) / max(1, len(live))))')
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+hit = sum(1 for t in live if db.execute("SELECT 1 FROM trips WHERE trip_id = ?", (t,)).fetchone())
+print(round(100 * hit / max(1, len(live))))
+EOF
+)
+rm -f /tmp/live_trips.txt
 log "Live trips matched by new schedule: ${pct}%"
 if [ "$pct" -lt "$MIN_MATCH_PCT" ]; then
-    log "Below ${MIN_MATCH_PCT}%: NOT swapping. Leaving $STATIC/partitioned.new for inspection."
+    log "Below ${MIN_MATCH_PCT}%: NOT swapping. Leaving $STATIC/schedule.new.* and gtfs.new for inspection."
     exit 1
 fi
 
 # 4. Swap in, keeping the previous copy.
-rm -rf "$STATIC/partitioned.prev" "$STATIC/gtfs.prev"
-mv "$STATIC/partitioned" "$STATIC/partitioned.prev"
-mv "$STATIC/partitioned.new" "$STATIC/partitioned"
-mv "$STATIC/schedule.new.json" "$STATIC/schedule.json"
 [ -f "$STATIC/schedule.sqlite" ] && mv "$STATIC/schedule.sqlite" "$STATIC/schedule.prev.sqlite"
 mv "$STATIC/schedule.new.sqlite" "$STATIC/schedule.sqlite"
+mv "$STATIC/schedule.new.json" "$STATIC/schedule.json"
+rm -rf "$STATIC/gtfs.prev"
+[ -d gtfs-routes ] && mv gtfs-routes "$STATIC/gtfs.prev"
+mv "$STATIC/gtfs.new" gtfs-routes
 
 # Route colors/shapes for the map come from the same feeds. Best effort: if
-# this fails, keep the previous map data and still restart the job below.
-[ -d gtfs-routes ] && mv gtfs-routes "$STATIC/gtfs.prev"
-cp -r "$STATIC/gtfs.new" gtfs-routes && rm -rf "$STATIC/gtfs.new"
+# this fails, keep the previous map data.
 if python3 gtfs-routes-to-json.py && python3 gtfs-shapes-to-json.py; then
     mv routeColors.json shapeColors.json shapes.json data/data/
     if docker compose build data-server >/dev/null && docker compose up -d --no-deps --no-build data-server; then
@@ -91,12 +92,7 @@ else
     log "WARNING: map route line upload failed; the map shows the previous routes"
 fi
 
-# The job loads the schedule once at startup: restart just that job. The
-# submitter resubmits only jobs that aren't running.
-jid=$(curl -s localhost:8081/jobs/overview | python3 -c 'import sys,json; print(next((j["jid"] for j in json.load(sys.stdin)["jobs"] if j["name"].endswith("schedule_adherence") and j["state"]=="RUNNING"), ""))')
-[ -n "$jid" ] && curl -s -X PATCH "localhost:8081/jobs/$jid?mode=cancel" >/dev/null && log "Cancelled schedule_adherence ($jid)"
-docker compose restart flink-gtfs-processor >/dev/null
-# The WebSocket server loads route shapes (gtfs-routes/) at startup, and the
-# stop-events service the schedule lookup (schedule.sqlite).
+# The WebSocket server loads route shapes (gtfs-routes/) at startup, and
+# stop-events the route shapes and the schedule lookup (schedule.sqlite).
 docker compose restart websocket-server stop-events >/dev/null
-log "Schedule refreshed (${pct}% of live trips matched); schedule_adherence resubmitted."
+log "Schedule refreshed (${pct}% of live trips matched)."
