@@ -34,6 +34,10 @@ PATH_AHEAD_S = 100        # route sent ahead of the fix: ~100 s of travel at its
 PATH_AHEAD_MIN_M = 400    #   at least 400 m and at most 1.5 km (500 m fixed was too
 PATH_AHEAD_MAX_M = 1500   #   short: 8% of moving buses ran off the end and stopped)
 OFF_ROUTE_M = 60          # fixes further than this from their shape aren't snapped
+SPEED_WINDOW_S = 120      # route speed = distance covered over the last ~2 minutes.
+                          # Replayed on 96k real fixes vs the last ~30 s only: next-fix
+                          # error 64 -> 57 m median, and mid-route buses shown stopped
+                          # (caught at a stop/light twice) 25.5% -> 5.9%.
 
 # Route shapes from the static schedule (mounted from gtfs-routes/). Buses are
 # moved along these in the browser so they stay on the street.
@@ -50,7 +54,7 @@ app = FastAPI()
 connected_clients = set()       # Store connected clients
 message_queue = asyncio.Queue()  # Buffer messages between Kafka and WebSocket
 buses = {}                       # bus id -> latest state sent to clients (event loop only)
-tracks = {}                      # bus id -> {"shape", "s"} internal route position
+tracks = {}                      # bus id -> {"shape", "s", "hist": [(ts, s)]} route position
 websocket_snapped = Counter("websocket_snapped_total", "Fixes snapped to their route shape", ["result"])
 
 
@@ -71,18 +75,20 @@ def update_state(raw):
     sid, shape = route_shapes.shape_for_trip(raw.get("trip_id", "")) if route_shapes else (None, None)
     if shape is not None:
         track = tracks.get(bus_id)
-        hint = track["s"] if track and track["shape"] == sid else None
+        same = track is not None and track["shape"] == sid
+        hint = track["s"] if same else None
         off, s_along, _ = shape.project(lat, lon, hint)
         if off <= OFF_ROUTE_M:
+            hist = [h for h in track["hist"] if ts - h[0] <= SPEED_WINDOW_S] if same else []
             vs = 0.0
-            if hint is not None and prev:
-                dt = ts - prev["ts"]
-                if 0 < dt <= MAX_VELOCITY_GAP:
-                    vs = min(max((s_along - hint) / dt, 0.0), MAX_SPEED_MPS)  # never backwards
+            if hist and ts - hist[0][0] <= MAX_VELOCITY_GAP + SPEED_WINDOW_S:
+                t_old, s_old = hist[0]                     # oldest fix within the window
+                if ts > t_old:
+                    vs = min(max((s_along - s_old) / (ts - t_old), 0.0), MAX_SPEED_MPS)  # never backwards
             ahead = min(max(vs * PATH_AHEAD_S, PATH_AHEAD_MIN_M), PATH_AHEAD_MAX_M)
             path, path_start = shape.segment(s_along - PATH_BEHIND_M, s_along + ahead)
             route = {"path": path, "pos": round(s_along - path_start, 1), "vs": round(vs, 2)}
-            tracks[bus_id] = {"shape": sid, "s": s_along}
+            tracks[bus_id] = {"shape": sid, "s": s_along, "hist": hist + [(ts, s_along)]}
             websocket_snapped.labels("snapped").inc()
         else:
             tracks.pop(bus_id, None)
