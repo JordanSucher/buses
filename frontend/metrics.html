@@ -46,7 +46,8 @@
   .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
   .kpi .label { color: var(--text-secondary); font-size: 13px; }
-  .kpi .value { font-size: 30px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .value { font-size: 30px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .kpi .value small { font-size: 16px; font-weight: 500; color: var(--text-secondary); margin-left: 3px; }
   .kpi .note { color: var(--text-muted); font-size: 12px; }
   h2 { font-size: 16px; margin: 0 0 2px; font-weight: 620; }
   .card > .sub { margin-bottom: 12px; font-size: 13px; }
@@ -177,7 +178,7 @@ function renderSummary(s) {
     ["Wait OK", pct(s.wait_ok_pct), "gaps within schedule + 3–5 min"],
     ["Bunched", pct(s.bunched_pct), "gaps under ¼ of scheduled"],
     ["Typical delay", delay(s.typical_delay_s), "min:sec late (median)"],
-    ["Average speed", mph(s.speed_kmh), s.speed_kmh == null ? "" : `${s.speed_kmh.toFixed(1)} km/h, incl. stops`],
+    ["Average speed", s.speed_kmh == null ? "–" : `${(s.speed_kmh / 1.609).toFixed(1)}<small>mph</small>`, s.speed_kmh == null ? "" : `${s.speed_kmh.toFixed(1)} km/h, incl. stops`],
     ["Stop arrivals", num(s.arrivals), "measured"],
   ];
   $("kpis").innerHTML = tiles.map(([l, v, n]) =>
