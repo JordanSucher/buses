@@ -352,11 +352,19 @@
         });
         map.on("mouseout", function() { map.getContainer().style.cursor = ""; });
 
-        // Popups: ask GL which bus is under the click.
+        // Popups open just above the clicked bus (not where the click landed) and
+        // follow it while open, since buses keep moving.
+        var popupBusId = null;
+        var busPopup = L.popup({ offset: [0, -10], autoPan: false })
+            .on("remove", function() { popupBusId = null; });
         map.on("click", function(e) {
             if (!glMap) return;
             var hit = busAt(e.latlng);
-            if (hit) L.popup().setLatLng(e.latlng).setContent("<b>Bus Route:</b> " + hit.properties.route).openOn(map);
+            var b = hit && buses[hit.properties.id];
+            if (!b) return;
+            var c = b.feature.geometry.coordinates;
+            popupBusId = hit.properties.id;
+            busPopup.setLatLng([c[1], c[0]]).setContent("<b>Bus Route:</b> " + b.route).openOn(map);
         });
 
         function upsertBus(s) {
@@ -372,7 +380,7 @@
                 b.feature = {
                     type: "Feature",
                     geometry: { type: "Point", coordinates: [s.lon, s.lat] },
-                    properties: { route: s.route, color: color, bearing: s.bearing || 0 }
+                    properties: { id: s.id, route: s.route, color: color, bearing: s.bearing || 0 }
                 };
                 busFeatures.push(b.feature);
             }
@@ -422,6 +430,11 @@
                 if (pruned) busFeatures = Object.values(buses).map(function(b) { return b.feature; });
             }
 
+            if (popupBusId) {
+                var pb = buses[popupBusId];
+                if (pb) { var pc = pb.feature.geometry.coordinates; busPopup.setLatLng([pc[1], pc[0]]); }
+                else map.closePopup(busPopup);                       // bus went stale
+            }
             if (glMap) glMap.getSource("buses").setData({ type: "FeatureCollection", features: busFeatures });
         }
 
