@@ -30,7 +30,9 @@ MAX_SPEED_MPS = 25        # faster than this between fixes = GPS jump, not motio
 MAX_VELOCITY_GAP = 120    # fixes further apart than this are too old to infer velocity
 M_PER_DEG = 111_320
 PATH_BEHIND_M = 200       # route sent behind the fix (corrections glide along it)
-PATH_AHEAD_M = 500        # route sent ahead of the fix (motion runs along it)
+PATH_AHEAD_S = 100        # route sent ahead of the fix: ~100 s of travel at its speed,
+PATH_AHEAD_MIN_M = 400    #   at least 400 m and at most 1.5 km (500 m fixed was too
+PATH_AHEAD_MAX_M = 1500   #   short: 8% of moving buses ran off the end and stopped)
 OFF_ROUTE_M = 60          # fixes further than this from their shape aren't snapped
 
 # Route shapes from the static schedule (mounted from gtfs-routes/). Buses are
@@ -77,7 +79,8 @@ def update_state(raw):
                 dt = ts - prev["ts"]
                 if 0 < dt <= MAX_VELOCITY_GAP:
                     vs = min(max((s_along - hint) / dt, 0.0), MAX_SPEED_MPS)  # never backwards
-            path, path_start = shape.segment(s_along - PATH_BEHIND_M, s_along + PATH_AHEAD_M)
+            ahead = min(max(vs * PATH_AHEAD_S, PATH_AHEAD_MIN_M), PATH_AHEAD_MAX_M)
+            path, path_start = shape.segment(s_along - PATH_BEHIND_M, s_along + ahead)
             route = {"path": path, "pos": round(s_along - path_start, 1), "vs": round(vs, 2)}
             tracks[bus_id] = {"shape": sid, "s": s_along}
             websocket_snapped.labels("snapped").inc()

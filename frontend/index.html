@@ -226,18 +226,22 @@
         // buildings; moving along the path keeps buses on the street, takes the
         // heading from the street, and corrections glide along the route too.
 
-        // Tuned by replaying 5 min of the real feed: buses stop and start constantly, so
-        // full-speed dead reckoning overshoots. 60% of the last velocity, capped at 45s,
-        // cut median position error from 105 m to 88 m and halved backward drift.
-        const MAX_EXTRAP_S = 45;     // stop dead-reckoning this long after the fix
-        const VELOCITY_DAMP = 0.6;   // fraction of the last observed velocity to project
-        const EASE_TAU_S = 3;        // corrections glide in over a few seconds
+        // Motion is steered by *speed*, not position: each bus keeps moving at about
+        // its route speed and gently speeds up or slows down to converge on where the
+        // data says it should be. Measured side by side on the live feed (~12,700
+        // updates each), the previous position-easing model with a 45 s cap showed
+        // moving buses frozen 27% of the time; steering cuts that to ~5% for ~10%
+        // larger corrections, which are absorbed as gradual speed changes.
+        const SPEED_DAMP = 0.8;      // fraction of the last route speed to expect
+        const STEER_T_S = 15;        // converge on the expected position over ~15 s
+        const MAX_ACCEL = 0.8;       // m/s per second: no visible jerks
+        const MIN_SPEED_FRAC = 0.25; // a moving bus never drops below 25% of its route speed
         const SNAP_METERS = 40;      // displayed bus further than this from its new path: jump
         const BACKTRACK_M = 150;     // overshoots smaller than this wait instead of reversing
         const STALE_S = 300;         // drop buses not heard from in 5 minutes
         const M_PER_DEG = 111320;
 
-        var buses = {};              // id -> {feature, route, lat, lon, t, path, pos, vs, d}
+        var buses = {};              // id -> {feature, route, lat, lon, t, path, pos, vs, d, v}
         var clockOffset = null;      // client seconds - server seconds
 
         function nowSec() { return Date.now() / 1000; }
@@ -284,10 +288,9 @@
             return best;
         }
 
-        // Where the bus should be now along its path: fix + damped route speed * age.
-        function predictedD(b, t) {
-            var age = Math.min(Math.max(t - b.t, 0), MAX_EXTRAP_S);
-            return Math.min(b.pos + b.vs * VELOCITY_DAMP * age, b.path.len);
+        // Where the data says the bus should be now along its path.
+        function expectedD(b, t) {
+            return Math.min(b.pos + b.vs * SPEED_DAMP * Math.max(t - b.t, 0), b.path.len);
         }
 
         // ---- Drawing: one GL symbol layer instead of ~2,000 HTML markers --------
@@ -393,7 +396,12 @@
                 // Carry the drawn position onto the new path so the correction
                 // glides along the street; jump if it's somewhere else entirely.
                 var proj = isNew ? null : projectOnPath(path, shown[1], shown[0]);
-                b.d = proj && proj.off <= SNAP_METERS ? proj.d : predictedD(b, nowSec());
+                if (proj && proj.off <= SNAP_METERS) {
+                    b.d = proj.d;                                 // keep going from here...
+                } else {
+                    b.d = expectedD(b, nowSec());                 // ...or start where expected
+                    b.v = b.vs * SPEED_DAMP;
+                }
             } else {
                 shown[0] = s.lon; shown[1] = s.lat;          // no route shape: hold at the fix
             }
@@ -407,14 +415,18 @@
             lastFrame = ts;
 
             var t = nowSec();
-            var alpha = 1 - Math.exp(-dt / EASE_TAU_S);
             for (var id in buses) {
                 var b = buses[id];
                 if (!b.path) continue;
-                var target = predictedD(b, t);
-                if (target >= b.d) b.d += (target - b.d) * alpha;      // glide forward
-                else if (b.d - target > BACKTRACK_M) b.d = target;     // far off: jump back
-                // else: prediction overshot slightly; wait rather than reverse
+                var exp = expectedD(b, t);
+                if (b.d - exp > BACKTRACK_M) { b.d = exp; b.v = b.vs * SPEED_DAMP; }  // far ahead: reset
+                // Steer speed toward closing the gap over STEER_T_S, within limits.
+                var vRoute = b.vs * SPEED_DAMP;
+                var want = vRoute + (exp - b.d) / STEER_T_S;
+                var lo = vRoute > 0.3 ? vRoute * MIN_SPEED_FRAC : 0;
+                var vTarget = Math.max(lo, Math.min(Math.max(vRoute * 2, 3), want));
+                b.v = (b.v || 0) + Math.max(-MAX_ACCEL * dt, Math.min(MAX_ACCEL * dt, vTarget - (b.v || 0)));
+                b.d = Math.min(b.d + Math.max(0, b.v) * dt, b.path.len);  // forward only
                 var p = pathPoint(b.path, b.d);
                 var c = b.feature.geometry.coordinates;
                 c[0] = p[1]; c[1] = p[0];
