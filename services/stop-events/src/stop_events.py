@@ -45,6 +45,9 @@ SUSPECT_DELAY_S = 3600    # |delay| beyond this: almost certainly a mis-tagged t
 FLUSH_EVERY_S = 5
 ROLLUP_EVERY_S = 300
 RETENTION_DAYS = 7
+HEADWAY_COVERAGE_S = 3600 # record a gap only with >= 1 h of arrival history behind it:
+                          # otherwise only short gaps can be seen and bunching reads
+                          # far too high (49% in the first hour of a fresh start)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stop_events (
@@ -200,6 +203,24 @@ class Tracker:
         self.last_at_stop = {}   # (route, dir, stop) -> (t, trip, sched)
         self.pending = []
         self.counts = {"fixes": 0, "events": 0}
+        self.history_start = time.time()   # earliest arrival history we have
+
+    def warm_start(self, conn):
+        """Reload the latest arrival at every stop (last 3 h) so a restart
+        doesn't lose the history that gaps between buses are measured from."""
+        with conn.cursor() as c:
+            c.execute("""SELECT DISTINCT ON (route_id, direction_id, stop_id)
+                             route_id, direction_id, stop_id, extract(epoch FROM observed_at), trip_id, scheduled_at
+                         FROM stop_events WHERE observed_at > now() - interval '3 hours'
+                         ORDER BY route_id, direction_id, stop_id, observed_at DESC""")
+            for route, d, stop, t, trip, sched in c.fetchall():
+                self.last_at_stop[(route, d, stop)] = (float(t), trip, sched)
+            c.execute("SELECT extract(epoch FROM min(observed_at)) FROM stop_events "
+                      "WHERE observed_at > now() - interval '3 hours'")
+            first = c.fetchone()[0]
+            if first:
+                self.history_start = float(first)
+        return len(self.last_at_stop)
 
     def fix(self, v):
         trip_id, vid, ts = v.get("trip_id"), v.get("id"), v.get("timestamp")
@@ -244,7 +265,8 @@ class Tracker:
         key = (info["route"], info["dir"], stop_id)
         prev = self.last_at_stop.get(key)
         headway = sched_headway = None
-        if prev and prev[1] != trip_id and 0 < t_arr - prev[0] < 3 * 3600:
+        if (prev and prev[1] != trip_id and 0 < t_arr - prev[0] < 3 * 3600
+                and t_arr - self.history_start >= HEADWAY_COVERAGE_S):
             headway = round(t_arr - prev[0])
             sh = (sched - prev[2]).total_seconds()
             if 0 < sh <= 2 * 3600:
@@ -293,6 +315,8 @@ def main():
     tracker = Tracker(Schedule(shapes))
     log(f"loaded {len(shapes.shapes)} route shapes in {time.time() - t0:.1f}s")
     conn = connect_db()
+    log(f"warm start: latest arrival at {tracker.warm_start(conn)} stops; gap history since "
+        f"{datetime.fromtimestamp(tracker.history_start, TZ):%H:%M}")
     kafka = consumer()
     last_flush = last_rollup = time.time()
     last_retention = 0.0
