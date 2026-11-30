@@ -7,8 +7,9 @@ Standard library only; runs on the server host:
 Writes next to the live data (ops/schedule/refresh_schedule.sh validates and
 swaps it in):
     analytics-static/schedule.new.sqlite
-        trips, stop times (indexed by trip) and stops, used by the stop-events
-        service to time each bus at each stop.
+        trips (with headsign), stop times (indexed by trip) and stops (with
+        names), used by the stop-events service to time each bus at each stop
+        and to predict arrivals.
     analytics-static/gtfs.new/<feed>/*.txt
         routes, trips, shapes, ... (everything but stop_times) for the route
         shapes the WebSocket server and stop-events load, and the map's route
@@ -55,10 +56,11 @@ def main():
     db = sqlite3.connect(SQLITE_OUT)
     db.executescript("""
         PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
-        CREATE TABLE trips (trip_id TEXT PRIMARY KEY, route_id TEXT, direction_id INTEGER, shape_id TEXT) WITHOUT ROWID;
+        CREATE TABLE trips (trip_id TEXT PRIMARY KEY, route_id TEXT, direction_id INTEGER, shape_id TEXT,
+                            headsign TEXT) WITHOUT ROWID;
         CREATE TABLE stop_times (trip_id TEXT, stop_sequence INTEGER, stop_id TEXT, arrival_time TEXT,
                                  PRIMARY KEY (trip_id, stop_sequence)) WITHOUT ROWID;
-        CREATE TABLE stops (stop_id TEXT PRIMARY KEY, lat REAL, lon REAL) WITHOUT ROWID;
+        CREATE TABLE stops (stop_id TEXT PRIMARY KEY, lat REAL, lon REAL, name TEXT) WITHOUT ROWID;
     """)
 
     summary = {"built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "feeds": {}}
@@ -78,11 +80,12 @@ def main():
                 with open(os.path.join(feed_dir, name), "wb") as f:
                     f.write(z.read(name))
 
-        db.executemany("INSERT OR REPLACE INTO trips VALUES (?,?,?,?)",
-                       ((r["trip_id"], r["route_id"], int(r.get("direction_id") or 0), r.get("shape_id"))
-                        for r in rows(z, "trips.txt")))
-        db.executemany("INSERT OR REPLACE INTO stops VALUES (?,?,?)",
-                       ((r["stop_id"], float(r["stop_lat"]), float(r["stop_lon"])) for r in rows(z, "stops.txt")))
+        db.executemany("INSERT OR REPLACE INTO trips VALUES (?,?,?,?,?)",
+                       ((r["trip_id"], r["route_id"], int(r.get("direction_id") or 0), r.get("shape_id"),
+                         r.get("trip_headsign")) for r in rows(z, "trips.txt")))
+        db.executemany("INSERT OR REPLACE INTO stops VALUES (?,?,?,?)",
+                       ((r["stop_id"], float(r["stop_lat"]), float(r["stop_lon"]), r.get("stop_name"))
+                        for r in rows(z, "stops.txt")))
         n = 0
         def stop_times():
             nonlocal n

@@ -21,6 +21,15 @@ Grafana and Metabase are served at `/grafana/` and `/metabase/`. Everything else
 
     ssh -L 8080:localhost:8080 -L 9090:localhost:9090 <server>
 
+## Live arrivals
+
+Click a stop (from street-level zoom) for its next buses, or a bus for its
+destination, delay and next stops (its route is highlighted). Predictions come
+from the stop-events service (`/api/live/`, proxied by nginx): arrival =
+last fix + distance still to go along the route / the bus's speed over the
+last ~15 min (including stops). Endpoints: `stops.geojson`, `stops/<stop_id>`,
+`vehicles/<vehicle_id>`.
+
 ## Static schedule
 
 The stop-events service (bus stats) and the map's route-following use MTA's

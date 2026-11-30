@@ -20,9 +20,13 @@ stats_route_hour (kept). Definitions follow MTA's bus metrics:
 """
 import json
 import os
+import re
 import sqlite3
 import sys
+import threading
 import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -43,6 +47,12 @@ OFF_ROUTE_M = 60          # fixes further than this from their shape are ignored
 MAX_GAP_S = 300           # don't interpolate across gaps between fixes longer than this
 SUSPECT_DELAY_S = 3600    # |delay| beyond this: almost certainly a mis-tagged trip
 FLUSH_EVERY_S = 5
+API_PORT = 8080           # live predictions, proxied by nginx at /api/live/
+SPEED_WINDOW_S = 900      # a bus's speed = distance along route over the last ~15 min
+SPEED_MIN_SPAN_S = 120    #   (needs at least 2 min of history; else a typical speed)
+TYPICAL_SPEED = 4.0       # m/s (~9 mph, the city median including stops)
+PREDICT_HORIZON_S = 3600  # predict arrivals up to an hour ahead
+STALE_FIX_S = 300         # no prediction for a bus not heard from in 5 min
 ROLLUP_EVERY_S = 300
 RETENTION_DAYS = 7
 HEADWAY_COVERAGE_S = 3600 # record a gap only with >= 1 h of arrival history behind it:
@@ -150,6 +160,8 @@ class Schedule:
         self.trips = {}
         self.patterns = {}
         self.stop_xy = {}
+        self.names = {}
+        self._stops_geojson = None
 
     def stop_pos(self, stop_id):
         if stop_id not in self.stop_xy:
@@ -157,13 +169,30 @@ class Schedule:
             self.stop_xy[stop_id] = r
         return self.stop_xy[stop_id]
 
+    def stop_name(self, stop_id):
+        if stop_id not in self.names:
+            r = self.db.execute("SELECT name FROM stops WHERE stop_id = ?", (stop_id,)).fetchone()
+            self.names[stop_id] = (r[0] if r else None) or stop_id
+        return self.names[stop_id]
+
+    def stops_geojson(self):
+        """All stops as a compact GeoJSON layer for the map (cached)."""
+        if self._stops_geojson is None:
+            feats = [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [round(lon, 5), round(lat, 5)]},
+                      "properties": {"id": sid, "name": name}}
+                     for sid, lat, lon, name in self.db.execute("SELECT stop_id, lat, lon, name FROM stops")]
+            self._stops_geojson = json.dumps({"type": "FeatureCollection", "features": feats},
+                                             separators=(",", ":")).encode()
+        return self._stops_geojson
+
     def trip(self, trip_id):
         if trip_id in self.trips:
             return self.trips[trip_id]
         if len(self.trips) > 20000:
             self.trips.clear()
         info = None
-        t = self.db.execute("SELECT route_id, direction_id, shape_id FROM trips WHERE trip_id = ?", (trip_id,)).fetchone()
+        t = self.db.execute("SELECT route_id, direction_id, shape_id, headsign FROM trips WHERE trip_id = ?",
+                            (trip_id,)).fetchone()
         shape = self.shapes.shapes.get(t[2]) if t else None
         if shape is not None:
             rows = self.db.execute("SELECT stop_sequence, stop_id, arrival_time FROM stop_times "
@@ -179,7 +208,7 @@ class Schedule:
                     s_list.append(s); hint = s
                 self.patterns[key] = s_list
             stops = [(seq, sid, secs(arr), s) for (seq, sid, arr), s in zip(rows, self.patterns[key])]
-            info = {"route": t[0], "dir": t[1], "shape": shape, "stops": stops}
+            info = {"route": t[0], "dir": t[1], "shape": shape, "shape_id": t[2], "headsign": t[3], "stops": stops}
         self.trips[trip_id] = info
         return info
 
@@ -240,7 +269,8 @@ class Tracker:
             nxt = 0
             while nxt < len(stops) and stops[nxt][3] < s - 5:
                 nxt += 1
-            self.bus[vid] = {"trip": trip_id, "ts": ts, "s": s, "next": nxt, "last_stop": None}
+            self.bus[vid] = {"trip": trip_id, "ts": ts, "s": s, "next": nxt, "last_stop": None,
+                             "hist": [(ts, s)], "delay": None}
             return
         if ts <= st["ts"] or s < st["s"] - 30:         # stale or GPS jitter backwards
             return
@@ -255,6 +285,64 @@ class Tracker:
             t_arr = st["ts"] + frac * dt
             self.emit(vid, trip_id, info, seq, stop_id, sched_s, stop_s, t_arr, is_origin=(seq == stops[0][0]))
         st["ts"], st["s"] = ts, s
+        st["hist"] = [h for h in st["hist"] if ts - h[0] <= SPEED_WINDOW_S] + [(ts, s)]
+
+    # ---- live predictions -------------------------------------------------
+    def speed(self, st):
+        """Metres per second along the route over the last ~15 minutes,
+        including time at stops and lights (what predictions need)."""
+        t0, s0 = st["hist"][0]
+        if st["ts"] - t0 >= SPEED_MIN_SPAN_S:
+            return min(max((st["s"] - s0) / (st["ts"] - t0), 1.5), 20.0)
+        return TYPICAL_SPEED
+
+    def upcoming(self, vid, now, limit=None):
+        """Predicted arrivals at this bus's remaining stops, within the horizon."""
+        st = self.bus.get(vid)
+        if not st or now - st["ts"] > STALE_FIX_S:
+            return None, []
+        info = self.schedule.trip(st["trip"])
+        if not info:
+            return None, []
+        v, out = self.speed(st), []
+        for seq, stop_id, sched_s, stop_s in info["stops"][st["next"]:]:
+            eta = max(st["ts"] + (stop_s - st["s"]) / v, now)     # data lags; never in the past
+            if eta - now > PREDICT_HORIZON_S:
+                break
+            _, sched = best_service_date(datetime.fromtimestamp(eta, TZ), sched_s)
+            out.append({"stop_id": stop_id, "eta": round(eta), "minutes": round((eta - now) / 60),
+                        "delay_s": round(eta - sched.timestamp())})
+            if limit and len(out) >= limit:
+                break
+        return info, out
+
+    def stop_arrivals(self, stop_id, now, limit=10):
+        rows = []
+        for vid, st in self.bus.items():
+            info = self.schedule.trips.get(st["trip"])
+            if not info or not any(x[1] == stop_id for x in info["stops"][st["next"]:]):
+                continue
+            info, pred = self.upcoming(vid, now)
+            p = next((x for x in pred if x["stop_id"] == stop_id), None)
+            if p:
+                rows.append({"vehicle": vid, "route": info["route"], "headsign": info["headsign"],
+                             "eta": p["eta"], "minutes": p["minutes"], "delay_s": p["delay_s"]})
+        rows.sort(key=lambda r: r["eta"])
+        return {"stop": {"id": stop_id, "name": self.schedule.stop_name(stop_id)}, "now": round(now),
+                "arrivals": rows[:limit]}
+
+    def vehicle(self, vid, now):
+        st = self.bus.get(vid)
+        if not st:
+            return None
+        info, pred = self.upcoming(vid, now, limit=5)
+        if not info:
+            return None
+        for p in pred:
+            p["name"] = self.schedule.stop_name(p["stop_id"])
+        return {"vehicle": vid, "route": info["route"], "headsign": info["headsign"],
+                "shape_id": info["shape_id"], "delay_s": st["delay"],
+                "fix_age_s": round(now - st["ts"]), "next_stops": pred}
 
     def emit(self, vid, trip_id, info, seq, stop_id, sched_s, stop_s, t_arr, is_origin):
         observed = datetime.fromtimestamp(t_arr, TZ)
@@ -280,9 +368,54 @@ class Tracker:
             seg_d, seg_t = stop_s - st["last_stop"][0], t_arr - st["last_stop"][1]
         st["last_stop"] = (stop_s, t_arr)
 
+        if not is_origin and not suspect:
+            st["delay"] = delay
         self.pending.append((service_date, trip_id, seq, info["route"], info["dir"], stop_id, vid,
                              observed, sched, delay, is_origin, suspect, headway, sched_headway, seg_d, seg_t))
         self.counts["events"] += 1
+
+
+LOCK = threading.Lock()   # the API reads tracker state the main loop updates
+
+
+class Api(BaseHTTPRequestHandler):
+    """Live predictions for the map: /api/live/stops.geojson,
+    /api/live/stops/<stop_id>, /api/live/vehicles/<vehicle_id>."""
+    tracker = None
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body, cache="no-store", ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        t = self.tracker
+        try:
+            if path == "/api/live/stops.geojson":
+                return self.reply(200, t.schedule.stops_geojson(), cache="public, max-age=3600",
+                                  ctype="application/geo+json")
+            m = re.fullmatch(r"/api/live/stops/([^/]+)", path)
+            if m:
+                with LOCK:
+                    data = t.stop_arrivals(m.group(1), time.time())
+                return self.reply(200, json.dumps(data).encode())
+            m = re.fullmatch(r"/api/live/vehicles/(.+)", path)
+            if m:
+                with LOCK:
+                    data = t.vehicle(m.group(1), time.time())
+                if data is None:
+                    return self.reply(404, b'{"error":"not tracked"}')
+                return self.reply(200, json.dumps(data).encode())
+            self.reply(404, b'{"error":"not found"}')
+        except Exception as e:
+            self.reply(500, json.dumps({"error": f"{type(e).__name__}: {e}"}).encode())
 
 
 def connect_db():
@@ -317,18 +450,23 @@ def main():
     conn = connect_db()
     log(f"warm start: latest arrival at {tracker.warm_start(conn)} stops; gap history since "
         f"{datetime.fromtimestamp(tracker.history_start, TZ):%H:%M}")
+    Api.tracker = tracker
+    threading.Thread(target=ThreadingHTTPServer(("0.0.0.0", API_PORT), Api).serve_forever, daemon=True).start()
+    log(f"live predictions API on :{API_PORT}")
     kafka = consumer()
     last_flush = last_rollup = time.time()
     last_retention = 0.0
     seen = {}
     while True:
-        for records in kafka.poll(timeout_ms=1000, max_records=5000).values():
-            for r in records:
-                v = r.value
-                if seen.get(v.get("id")) == v.get("timestamp"):
-                    continue
-                seen[v.get("id")] = v.get("timestamp")
-                tracker.fix(v)
+        batch = kafka.poll(timeout_ms=1000, max_records=5000)
+        with LOCK:
+            for records in batch.values():
+                for r in records:
+                    v = r.value
+                    if seen.get(v.get("id")) == v.get("timestamp"):
+                        continue
+                    seen[v.get("id")] = v.get("timestamp")
+                    tracker.fix(v)
         now = time.time()
         if tracker.pending and now - last_flush >= FLUSH_EVERY_S:
             with conn.cursor() as c:
