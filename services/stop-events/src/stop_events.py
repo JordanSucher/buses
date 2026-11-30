@@ -52,7 +52,7 @@ API_PORT = 8080           # live predictions, proxied by nginx at /api/live/
 SPEED_WINDOW_S = 900      # a bus's speed = distance along route over the last ~15 min
 SPEED_MIN_SPAN_S = 120    #   (needs at least 2 min of history; else a typical speed)
 TYPICAL_SPEED = 4.0       # m/s (~9 mph, the city median including stops)
-PREDICT_HORIZON_S = 3600  # predict arrivals up to an hour ahead
+PREDICT_HORIZON_S = 1800  # predict arrivals up to 30 min ahead (further out they overestimated by up to ~20 min)
 STALE_FIX_S = 300         # no prediction for a bus not heard from in 5 min
 ROLLUP_EVERY_S = 300
 RETENTION_DAYS = 9        # > 7 so last week is still whole when it is finalized on Monday

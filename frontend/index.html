@@ -456,7 +456,7 @@
                         return "<tr><td>" + badge(a.route) + '</td><td class="dest">' + esc(a.headsign || "") + '</td><td class="when">' + when(a.minutes) + late + "</td></tr>";
                     }).join("");
                     stopPopup.setContent('<div class="live"><h4>' + esc(name) + "</h4>" +
-                        (rows ? "<table>" + rows + "</table>" : '<div class="muted">No buses predicted in the next hour.</div>') + "</div>");
+                        (rows ? "<table>" + rows + "</table>" : '<div class="muted">No buses predicted in the next 30 minutes.</div>') + "</div>");
                 });
             }
             clearInterval(popupTimer); refresh(); popupTimer = setInterval(refresh, 20000);
