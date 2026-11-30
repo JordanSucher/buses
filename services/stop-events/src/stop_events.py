@@ -56,7 +56,7 @@ PREDICT_HORIZON_S = 3600  # predict arrivals up to an hour ahead
 STALE_FIX_S = 300         # no prediction for a bus not heard from in 5 min
 ROLLUP_EVERY_S = 300
 RETENTION_DAYS = 9        # > 7 so last week is still whole when it is finalized on Monday
-SEGMENT_ROLLUP_EVERY_S = 6 * 3600
+SEGMENT_ROLLUP_EVERY_S = 3600
 PERIODS = [(0, 6), (6, 10), (10, 15), (15, 19), (19, 24)]   # local hours; see stats_segment_week
 HEADWAY_COVERAGE_S = 3600 # record a gap only with >= 1 h of arrival history behind it:
                           # otherwise only short gaps can be seen and bunching reads
@@ -555,7 +555,7 @@ class Api(BaseHTTPRequestHandler):
 
 
 def segment_rollups():
-    """Every 6 h, rebuild this week's block speeds; on Mondays also finalize
+    """Every hour, rebuild this week's block speeds; on Mondays also finalize
     last week (its raw events are still kept, RETENTION_DAYS > 7)."""
     conn = None
     while True:

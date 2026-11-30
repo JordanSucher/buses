@@ -128,7 +128,7 @@ async function init() {
     `<option value="${w.week}">Week of ${new Date(w.week + "T12:00").toLocaleDateString("en-US",
       { month: "short", day: "numeric", year: "numeric" })}</option>`).join("");
   if (!weeks.weeks.length) {
-    document.getElementById("subtitle").textContent = "No data yet: the first weekly figures appear within 6 hours.";
+    document.getElementById("subtitle").textContent = "No data yet: figures are updated every hour.";
     return;
   }
   state.week = weeks.weeks[0].week;
