@@ -1,27 +1,254 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MTA Bus Statistics</title>
-</head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NYC Bus Performance</title>
 <style>
-	.container {
-		width: 100vw;
-		height: 100vh;
-		padding: 0;
-		margin: 0;
-	}
-	.responsive-iframe {
-		width: 100%;
-		height: 100%;
-	}
+  .viz-root {
+    color-scheme: light;
+    --page:           #f4f4f2;
+    --surface-1:      #fcfcfb;
+    --border:         #e2e1dc;
+    --grid:           #ebeae6;
+    --text-primary:   #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted:     #7a7975;
+    --series-1:       #2a78d6;
+    --hover:          #f0efeb;
+  }
+  @media (prefers-color-scheme: dark) {
+    .viz-root {
+      color-scheme: dark;
+      --page:           #121211;
+      --surface-1:      #1a1a19;
+      --border:         #2e2e2c;
+      --grid:           #262624;
+      --text-primary:   #f0efec;
+      --text-secondary: #c3c2b7;
+      --text-muted:     #8d8c85;
+      --series-1:       #3987e5;
+      --hover:          #232322;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  .viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh;
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 48px; }
+  header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+  h1 { font-size: 24px; margin: 0 0 4px; font-weight: 650; }
+  .sub { color: var(--text-secondary); margin: 0; font-size: 14px; }
+  .sub a, footer a { color: var(--series-1); text-decoration: none; }
+  .range { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface-1); }
+  .range button { border: 0; background: none; color: var(--text-secondary); padding: 7px 14px; font: inherit; font-size: 14px; cursor: pointer; }
+  .range button[aria-pressed="true"] { background: var(--hover); color: var(--text-primary); font-weight: 600; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi .label { color: var(--text-secondary); font-size: 13px; }
+  .kpi .value { font-size: 30px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .note { color: var(--text-muted); font-size: 12px; }
+  h2 { font-size: 16px; margin: 0 0 2px; font-weight: 620; }
+  .card > .sub { margin-bottom: 12px; font-size: 13px; }
+  .chart { position: relative; }
+  .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .chart text { fill: var(--text-muted); font-size: 11px; }
+  .chart .grid { stroke: var(--grid); stroke-width: 1; }
+  .chart .bar { fill: var(--series-1); }
+  .chart .hit { fill: transparent; cursor: default; }
+  .chart .hit:hover + .bar, .chart .bar.active { opacity: 0.8; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,.12); white-space: nowrap;
+    transform: translate(-50%, calc(-100% - 10px)); display: none; }
+  .tip b { font-weight: 620; }
+  .tip .muted { color: var(--text-secondary); }
+  .tablebar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+  input[type=search] { font: inherit; font-size: 14px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--page); color: var(--text-primary); width: 200px; }
+  .tablewrap { overflow-x: auto; max-height: 560px; overflow-y: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { position: sticky; top: 0; background: var(--surface-1); color: var(--text-secondary); font-weight: 600; font-size: 13px; cursor: pointer; user-select: none; }
+  th[aria-sort="ascending"]::after { content: " ▲"; font-size: 10px; }
+  th[aria-sort="descending"]::after { content: " ▼"; font-size: 10px; }
+  tbody tr:hover { background: var(--hover); }
+  td.muted { color: var(--text-muted); }
+  .grid2 { display: grid; gap: 16px; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 8px 0 0; font-size: 14px; }
+  dt { font-weight: 600; }
+  dd { margin: 0; color: var(--text-secondary); }
+  footer { color: var(--text-muted); font-size: 13px; margin-top: 18px; }
+  .empty { color: var(--text-secondary); padding: 24px 0; text-align: center; }
 </style>
-<body class="container">
-    <iframe
-	class="responsive-iframe"
-	src="https://buses.jordansucher.com/metabase/public/dashboard/8abff4b9-b026-47dd-9964-c5968a4917ac#downloads=false"
-    	allowtransparency>
-    </iframe>
+</head>
+<body class="viz-root">
+<div class="wrap">
+  <header>
+    <div>
+      <h1>NYC bus performance</h1>
+      <p class="sub" id="subtitle">Loading…</p>
+    </div>
+    <div class="range" role="group" aria-label="Time range">
+      <button data-hours="24">24 hours</button>
+      <button data-hours="168" aria-pressed="true">7 days</button>
+      <button data-hours="720">30 days</button>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis" aria-label="Headline figures"></section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>On time by hour of day</h2>
+      <p class="sub">Share of stop arrivals between 1 minute early and 5 minutes late (New York time)</p>
+      <div class="chart" id="chart"><div class="tip" id="tip"></div></div>
+    </section>
+
+    <section class="card">
+      <div class="tablebar">
+        <div><h2>By route</h2><p class="sub" style="margin:0">Click a column to sort</p></div>
+        <input type="search" id="search" placeholder="Filter routes (e.g. M15)" aria-label="Filter routes">
+      </div>
+      <div class="tablewrap"><table id="routes">
+        <thead><tr>
+          <th data-key="route_id">Route</th>
+          <th data-key="on_time_pct">On time</th>
+          <th data-key="typical_delay_s">Typical delay</th>
+          <th data-key="wait_ok_pct">Wait OK</th>
+          <th data-key="bunched_pct">Bunched</th>
+          <th data-key="speed_kmh">Speed</th>
+          <th data-key="arrivals">Arrivals</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </section>
+
+    <section class="card">
+      <h2>How these are measured</h2>
+      <dl>
+        <dt>Arrival</dt><dd>The moment a bus passes a stop, found by placing its GPS positions on its route and interpolating between them. Each trip counts once per stop; a trip's first stop is excluded.</dd>
+        <dt>On time</dt><dd>Arrival between 1 minute early and 5 minutes late versus the schedule (MTA's definition).</dd>
+        <dt>Typical delay</dt><dd>Median minutes late (negative = early), averaged across routes and hours by number of arrivals.</dd>
+        <dt>Wait OK</dt><dd>Share of gaps between consecutive buses at a stop that are no more than 3 minutes (weekday peaks) or 5 minutes (other times) longer than scheduled. This is MTA's "wait assessment" and is closest to what riders feel.</dd>
+        <dt>Bunched</dt><dd>Share of gaps less than a quarter of the scheduled gap: buses arriving nearly together.</dd>
+        <dt>Speed</dt><dd>Total distance along routes divided by total time between stops, including time stopped at stops and lights.</dd>
+        <dt>Excluded</dt><dd>Delays over an hour (almost always a bus still tagged with an old trip) and impossible speeds.</dd>
+      </dl>
+    </section>
+  </div>
+
+  <footer>
+    <a href="/">← Live map</a> · Data: MTA Bus Time and GTFS. Statistics from before November 2026 used a different
+    method and are kept separately in <a href="https://buses.jordansucher.com/metabase/public/dashboard/8abff4b9-b026-47dd-9964-c5968a4917ac" target="_blank" rel="noopener">the archive dashboard</a>.
+  </footer>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let hours = 168, routes = [], sortKey = "arrivals", sortDir = -1;
+
+const pct = (v) => v == null ? "–" : `${Math.round(v)}%`;
+const num = (v) => v == null ? "–" : Math.round(v).toLocaleString();
+const mph = (kmh) => kmh == null ? "–" : `${(kmh / 1.609).toFixed(1)} mph`;
+function delay(s) {
+  if (s == null) return "–";
+  const a = Math.abs(Math.round(s)), m = Math.floor(a / 60), sec = String(a % 60).padStart(2, "0");
+  return `${s < 0 ? "−" : ""}${m}:${sec}`;
+}
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+async function load() {
+  const q = `?hours=${hours}`;
+  const [summary, byHour, byRoute] = await Promise.all(
+    ["summary", "hours", "routes"].map((p) => fetch(`/api/stats/${p}${q}`).then((r) => r.json())));
+  routes = byRoute;
+  renderSummary(summary);
+  renderChart(byHour);
+  renderTable();
+}
+
+function renderSummary(s) {
+  const span = s.first_hour ? `${new Date(s.first_hour).toLocaleString([], { month: "short", day: "numeric", hour: "numeric" })} – ${new Date(s.last_hour).toLocaleString([], { month: "short", day: "numeric", hour: "numeric" })}` : "no data yet";
+  const label = { 24: "last 24 hours", 168: "last 7 days", 720: "last 30 days" }[hours];
+  $("subtitle").innerHTML = `${label} · ${esc(span)} · ${num(s.routes)} routes`;
+  const tiles = [
+    ["On time", pct(s.on_time_pct), "of stop arrivals"],
+    ["Wait OK", pct(s.wait_ok_pct), "gaps within schedule + 3–5 min"],
+    ["Bunched", pct(s.bunched_pct), "gaps under ¼ of scheduled"],
+    ["Typical delay", delay(s.typical_delay_s), "min:sec late (median)"],
+    ["Average speed", mph(s.speed_kmh), s.speed_kmh == null ? "" : `${s.speed_kmh.toFixed(1)} km/h, incl. stops`],
+    ["Stop arrivals", num(s.arrivals), "measured"],
+  ];
+  $("kpis").innerHTML = tiles.map(([l, v, n]) =>
+    `<div class="card kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></div>`).join("");
+}
+
+function renderChart(rows) {
+  const el = $("chart"), tip = $("tip");
+  el.querySelectorAll("svg, .empty").forEach((n) => n.remove());
+  if (!rows.length) { el.insertAdjacentHTML("beforeend", `<div class="empty">No data in this range yet.</div>`); return; }
+  const byHour = Object.fromEntries(rows.map((r) => [r.hour, r]));
+  const W = 960, H = 240, L = 36, R = 8, T = 10, B = 26, plotW = W - L - R, plotH = H - T - B;
+  const band = plotW / 24, bw = Math.min(24, band - 6), y = (v) => T + plotH - (v / 100) * plotH;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="On-time percentage by hour of day">`;
+  for (const g of [0, 25, 50, 75, 100]) {
+    svg += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}"/>`;
+    svg += `<text x="${L - 6}" y="${y(g) + 4}" text-anchor="end">${g}%</text>`;
+  }
+  for (let h = 0; h < 24; h++) {
+    const x = L + h * band + (band - bw) / 2, r = byHour[h];
+    if (h % 3 === 0) svg += `<text x="${L + h * band + band / 2}" y="${H - 8}" text-anchor="middle">${h === 0 ? "12a" : h < 12 ? h + "a" : h === 12 ? "12p" : (h - 12) + "p"}</text>`;
+    if (!r || r.on_time_pct == null) continue;
+    const top = y(r.on_time_pct), hgt = T + plotH - top, rad = Math.min(4, hgt);
+    // 4px rounded data-end, square at the baseline
+    const path = `M${x},${T + plotH} V${top + rad} Q${x},${top} ${x + rad},${top} H${x + bw - rad} Q${x + bw},${top} ${x + bw},${top + rad} V${T + plotH} Z`;
+    svg += `<rect class="hit" data-h="${h}" x="${L + h * band}" y="${T}" width="${band}" height="${plotH}"/>`;
+    svg += `<path class="bar" d="${path}"/>`;
+  }
+  svg += `</svg>`;
+  el.insertAdjacentHTML("afterbegin", svg);
+  el.querySelectorAll(".hit").forEach((hit) => {
+    hit.addEventListener("mouseenter", () => {
+      const r = byHour[hit.dataset.h], h = +hit.dataset.h;
+      const label = new Date(2000, 0, 1, h).toLocaleTimeString([], { hour: "numeric" });
+      tip.innerHTML = `<b>${label}</b><br>${pct(r.on_time_pct)} on time<br><span class="muted">${num(r.arrivals)} arrivals · wait OK ${pct(r.wait_ok_pct)}</span>`;
+      const box = el.getBoundingClientRect(), hb = hit.getBoundingClientRect(), bar = hit.nextElementSibling.getBoundingClientRect();
+      tip.style.left = `${hb.left - box.left + hb.width / 2}px`;
+      tip.style.top = `${bar.top - box.top}px`;
+      tip.style.display = "block";
+    });
+    hit.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+  });
+}
+
+function renderTable() {
+  const f = $("search").value.trim().toUpperCase();
+  const rows = routes.filter((r) => !f || r.route_id.toUpperCase().includes(f)).sort((a, b) => {
+    const x = a[sortKey], y2 = b[sortKey];
+    if (x == null) return 1; if (y2 == null) return -1;
+    return (typeof x === "string" ? x.localeCompare(y2, undefined, { numeric: true }) : x - y2) * sortDir;
+  });
+  document.querySelectorAll("#routes th").forEach((th) =>
+    th.setAttribute("aria-sort", th.dataset.key === sortKey ? (sortDir > 0 ? "ascending" : "descending") : "none"));
+  $("routes").tBodies[0].innerHTML = rows.length ? rows.map((r) => `<tr>
+      <td>${esc(r.route_id)}</td><td>${pct(r.on_time_pct)}</td><td>${delay(r.typical_delay_s)}</td>
+      <td>${pct(r.wait_ok_pct)}</td><td>${pct(r.bunched_pct)}</td><td>${mph(r.speed_kmh)}</td>
+      <td class="muted">${num(r.arrivals)}</td></tr>`).join("")
+    : `<tr><td colspan="7" class="empty">No routes match.</td></tr>`;
+}
+
+document.querySelectorAll("#routes th").forEach((th) => th.addEventListener("click", () => {
+  if (sortKey === th.dataset.key) sortDir = -sortDir;
+  else { sortKey = th.dataset.key; sortDir = th.dataset.key === "route_id" ? 1 : -1; }
+  renderTable();
+}));
+$("search").addEventListener("input", renderTable);
+document.querySelectorAll(".range button").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".range button").forEach((x) => x.setAttribute("aria-pressed", x === b));
+  hours = +b.dataset.hours; load();
+}));
+load().catch((e) => { $("subtitle").textContent = "Couldn't load statistics: " + e.message; });
+</script>
 </body>
 </html>

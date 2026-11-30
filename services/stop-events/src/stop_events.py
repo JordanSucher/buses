@@ -1,0 +1,328 @@
+"""Stop events: when each bus passed each stop, and the stats built from that.
+
+Replaces the Flink schedule-adherence logic, which timed an "arrival" at the
+first moment a bus reported a stop as its *next* stop (i.e. when it left the
+previous one: 30 s to 2+ min early), counted ~19% of trip/stop pairs twice,
+and kept outliers in plain means.
+
+For each new GPS fix the bus is placed on its trip's route shape; every stop
+between the previous fix and this one gets one event, timed by interpolating
+along the route. Each event carries:
+  delay        vs. the scheduled arrival (best-fitting service date)
+  headway      gap behind the previous bus at that stop on that route and
+               direction, and the scheduled gap between those two trips
+  segment      distance and time since this trip's previous stop (for speed)
+Events go to Postgres (stop_events, 7 days); hourly per-route stats go to
+stats_route_hour (kept). Definitions follow MTA's bus metrics:
+  on time        1 min early to 5 min late
+  wait OK        gap <= scheduled gap + 3 min (weekday peaks) / + 5 min
+  bunched        gap < 25% of the scheduled gap
+"""
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import date, datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
+
+import psycopg2
+import psycopg2.extras
+from kafka import KafkaConsumer
+
+sys.path.insert(0, "/shared")                 # route_shapes.py from the stream processor
+from route_shapes import RouteShapes          # noqa: E402
+
+TZ = ZoneInfo("America/New_York")
+TOPIC = "raw.transit.vehicle_positions"
+SCHEDULE_DB = os.environ.get("SCHEDULE_DB", "/data/schedule.sqlite")
+GTFS_DIR = os.environ.get("GTFS_DIR", "/gtfs")
+DATABASE_URL = os.environ["DATABASE_URL"]
+
+OFF_ROUTE_M = 60          # fixes further than this from their shape are ignored
+MAX_GAP_S = 300           # don't interpolate across gaps between fixes longer than this
+SUSPECT_DELAY_S = 3600    # |delay| beyond this: almost certainly a mis-tagged trip
+FLUSH_EVERY_S = 5
+ROLLUP_EVERY_S = 300
+RETENTION_DAYS = 7
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS stop_events (
+    service_date    date     NOT NULL,
+    trip_id         text     NOT NULL,
+    stop_sequence   int      NOT NULL,
+    route_id        text     NOT NULL,
+    direction_id    smallint NOT NULL,
+    stop_id         text     NOT NULL,
+    vehicle_id      text,
+    observed_at     timestamptz NOT NULL,     -- when the bus passed the stop (UTC)
+    scheduled_at    timestamptz,
+    delay_s         int,
+    is_origin       boolean  NOT NULL,         -- first stop: departure matters, excluded
+    suspect         boolean  NOT NULL,         -- |delay| > 1 h: excluded from stats
+    headway_s       int,                       -- gap behind the previous bus at this stop
+    sched_headway_s int,                       -- scheduled gap between those two trips
+    seg_dist_m      real,                      -- since this trip's previous stop
+    seg_time_s      real,
+    PRIMARY KEY (service_date, trip_id, stop_sequence)
+);
+CREATE INDEX IF NOT EXISTS stop_events_observed_at ON stop_events (observed_at);
+
+CREATE TABLE IF NOT EXISTS stats_route_hour (
+    hour_local      timestamp NOT NULL,        -- hour in New York local time
+    route_id        text      NOT NULL,
+    direction_id    smallint  NOT NULL,
+    arrivals        int,
+    delay_median_s  real,
+    delay_p90_s     real,
+    on_time_pct     real,
+    headways        int,
+    wait_ok_pct     real,
+    bunched_pct     real,
+    dist_m          real,
+    time_s          real,
+    speed_kmh       real,
+    PRIMARY KEY (hour_local, route_id, direction_id)
+);
+"""
+
+# Recompute the current and previous two (NY local) hours from raw events.
+ROLLUP = """
+WITH since AS (
+    SELECT (date_trunc('hour', now() AT TIME ZONE 'America/New_York') - interval '2 hours') AS h
+), ev AS (
+    SELECT e.*, date_trunc('hour', e.observed_at AT TIME ZONE 'America/New_York') AS hour_local
+    FROM stop_events e, since
+    WHERE e.observed_at >= (since.h AT TIME ZONE 'America/New_York')
+)
+INSERT INTO stats_route_hour
+SELECT hour_local, route_id, direction_id,
+    count(*) FILTER (WHERE ok),
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY delay_s) FILTER (WHERE ok),
+    percentile_cont(0.9) WITHIN GROUP (ORDER BY delay_s) FILTER (WHERE ok),
+    100.0 * avg((delay_s BETWEEN -60 AND 300)::int) FILTER (WHERE ok),
+    count(*) FILTER (WHERE hw),
+    100.0 * avg((headway_s <= sched_headway_s + CASE WHEN peak THEN 180 ELSE 300 END)::int) FILTER (WHERE hw),
+    100.0 * avg((headway_s < 0.25 * sched_headway_s)::int) FILTER (WHERE hw),
+    sum(seg_dist_m) FILTER (WHERE seg),
+    sum(seg_time_s) FILTER (WHERE seg),
+    3.6 * sum(seg_dist_m) FILTER (WHERE seg) / NULLIF(sum(seg_time_s) FILTER (WHERE seg), 0)
+FROM (
+    SELECT *,
+        (NOT is_origin AND NOT suspect AND delay_s IS NOT NULL) AS ok,
+        (sched_headway_s IS NOT NULL AND NOT suspect) AS hw,
+        (seg_time_s > 0 AND seg_dist_m > 0 AND seg_time_s < 1800
+            AND 3.6 * seg_dist_m / seg_time_s < 80) AS seg,
+        (extract(isodow FROM hour_local) <= 5
+            AND (extract(hour FROM hour_local) BETWEEN 6 AND 8
+                 OR extract(hour FROM hour_local) BETWEEN 16 AND 18)) AS peak
+    FROM ev
+) x
+GROUP BY hour_local, route_id, direction_id
+ON CONFLICT (hour_local, route_id, direction_id) DO UPDATE SET
+    arrivals = EXCLUDED.arrivals, delay_median_s = EXCLUDED.delay_median_s,
+    delay_p90_s = EXCLUDED.delay_p90_s, on_time_pct = EXCLUDED.on_time_pct,
+    headways = EXCLUDED.headways, wait_ok_pct = EXCLUDED.wait_ok_pct,
+    bunched_pct = EXCLUDED.bunched_pct, dist_m = EXCLUDED.dist_m,
+    time_s = EXCLUDED.time_s, speed_kmh = EXCLUDED.speed_kmh;
+"""
+
+
+def log(msg):
+    print(f"[{datetime.now(TZ):%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+
+
+def secs(hms):
+    h, m, s = (int(x) for x in hms.split(":"))
+    return h * 3600 + m * 60 + s
+
+
+class Schedule:
+    """Per-trip stop lists from schedule.sqlite, with each stop's distance along
+    the trip's route shape (computed once per shape + stop pattern)."""
+
+    def __init__(self, shapes):
+        self.db = sqlite3.connect(f"file:{SCHEDULE_DB}?mode=ro", uri=True, check_same_thread=False)
+        self.shapes = shapes
+        self.trips = {}
+        self.patterns = {}
+        self.stop_xy = {}
+
+    def stop_pos(self, stop_id):
+        if stop_id not in self.stop_xy:
+            r = self.db.execute("SELECT lat, lon FROM stops WHERE stop_id = ?", (stop_id,)).fetchone()
+            self.stop_xy[stop_id] = r
+        return self.stop_xy[stop_id]
+
+    def trip(self, trip_id):
+        if trip_id in self.trips:
+            return self.trips[trip_id]
+        if len(self.trips) > 20000:
+            self.trips.clear()
+        info = None
+        t = self.db.execute("SELECT route_id, direction_id, shape_id FROM trips WHERE trip_id = ?", (trip_id,)).fetchone()
+        shape = self.shapes.shapes.get(t[2]) if t else None
+        if shape is not None:
+            rows = self.db.execute("SELECT stop_sequence, stop_id, arrival_time FROM stop_times "
+                                   "WHERE trip_id = ? ORDER BY stop_sequence", (trip_id,)).fetchall()
+            key = (t[2], tuple(r[1] for r in rows))
+            if key not in self.patterns:                       # place stops on the shape, in order
+                s_list, hint = [], None
+                for _, stop_id, _ in rows:
+                    pos = self.stop_pos(stop_id)
+                    s = shape.project(pos[0], pos[1], hint)[1] if pos else (hint or 0.0)
+                    if hint is not None and s < hint:          # keep stops in route order
+                        s = hint
+                    s_list.append(s); hint = s
+                self.patterns[key] = s_list
+            stops = [(seq, sid, secs(arr), s) for (seq, sid, arr), s in zip(rows, self.patterns[key])]
+            info = {"route": t[0], "dir": t[1], "shape": shape, "stops": stops}
+        self.trips[trip_id] = info
+        return info
+
+
+def best_service_date(observed, sched_s):
+    """Service date whose scheduled time is closest to when the bus was seen
+    (GTFS times run past 24:00 for trips that cross midnight)."""
+    local = observed.astimezone(TZ)
+    best = None
+    for d in (local.date() - timedelta(days=1), local.date()):
+        sched = datetime.combine(d, dtime(), TZ) + timedelta(seconds=sched_s)
+        if best is None or abs((observed - sched).total_seconds()) < abs((observed - best[1]).total_seconds()):
+            best = (d, sched)
+    return best
+
+
+class Tracker:
+    def __init__(self, schedule):
+        self.schedule = schedule
+        self.bus = {}            # vehicle -> {trip, ts, s, next, last_stop: (s, t)}
+        self.last_at_stop = {}   # (route, dir, stop) -> (t, trip, sched)
+        self.pending = []
+        self.counts = {"fixes": 0, "events": 0}
+
+    def fix(self, v):
+        trip_id, vid, ts = v.get("trip_id"), v.get("id"), v.get("timestamp")
+        if not trip_id or not vid or not ts:
+            return
+        info = self.schedule.trip(trip_id)
+        if not info:
+            return
+        st = self.bus.get(vid)
+        same = st is not None and st["trip"] == trip_id
+        off, s, _ = info["shape"].project(v["latitude"], v["longitude"], st["s"] if same else None)
+        if off > OFF_ROUTE_M:
+            return
+        self.counts["fixes"] += 1
+        stops = info["stops"]
+        if not same:                                   # new trip: skip stops already passed
+            nxt = 0
+            while nxt < len(stops) and stops[nxt][3] < s - 5:
+                nxt += 1
+            self.bus[vid] = {"trip": trip_id, "ts": ts, "s": s, "next": nxt, "last_stop": None}
+            return
+        if ts <= st["ts"] or s < st["s"] - 30:         # stale or GPS jitter backwards
+            return
+        dt = ts - st["ts"]
+        while st["next"] < len(stops) and stops[st["next"]][3] <= s:
+            seq, stop_id, sched_s, stop_s = stops[st["next"]]
+            st["next"] += 1
+            if dt > MAX_GAP_S:                          # too long a gap to time it well
+                st["last_stop"] = None
+                continue
+            frac = 1.0 if s <= st["s"] else min(max((stop_s - st["s"]) / (s - st["s"]), 0.0), 1.0)
+            t_arr = st["ts"] + frac * dt
+            self.emit(vid, trip_id, info, seq, stop_id, sched_s, stop_s, t_arr, is_origin=(seq == stops[0][0]))
+        st["ts"], st["s"] = ts, s
+
+    def emit(self, vid, trip_id, info, seq, stop_id, sched_s, stop_s, t_arr, is_origin):
+        observed = datetime.fromtimestamp(t_arr, TZ)
+        service_date, sched = best_service_date(observed, sched_s)
+        delay = round((observed - sched).total_seconds())
+        suspect = abs(delay) > SUSPECT_DELAY_S
+
+        key = (info["route"], info["dir"], stop_id)
+        prev = self.last_at_stop.get(key)
+        headway = sched_headway = None
+        if prev and prev[1] != trip_id and 0 < t_arr - prev[0] < 3 * 3600:
+            headway = round(t_arr - prev[0])
+            sh = (sched - prev[2]).total_seconds()
+            if 0 < sh <= 2 * 3600:
+                sched_headway = round(sh)
+        if not prev or t_arr > prev[0]:
+            self.last_at_stop[key] = (t_arr, trip_id, sched)
+
+        st = self.bus[vid]
+        seg_d = seg_t = None
+        if st["last_stop"]:
+            seg_d, seg_t = stop_s - st["last_stop"][0], t_arr - st["last_stop"][1]
+        st["last_stop"] = (stop_s, t_arr)
+
+        self.pending.append((service_date, trip_id, seq, info["route"], info["dir"], stop_id, vid,
+                             observed, sched, delay, is_origin, suspect, headway, sched_headway, seg_d, seg_t))
+        self.counts["events"] += 1
+
+
+def connect_db():
+    while True:
+        try:
+            conn = psycopg2.connect(DATABASE_URL)
+            conn.autocommit = True
+            with conn.cursor() as c:
+                c.execute(SCHEMA)
+            return conn
+        except Exception as e:
+            log(f"database not ready ({e}); retrying")
+            time.sleep(5)
+
+
+def consumer():
+    while True:
+        try:
+            return KafkaConsumer(TOPIC, bootstrap_servers="kafka:9092", group_id="stop-events",
+                                 auto_offset_reset="latest", enable_auto_commit=True,
+                                 value_deserializer=lambda b: json.loads(b))
+        except Exception as e:
+            log(f"Kafka not ready ({type(e).__name__}); retrying")
+            time.sleep(5)
+
+
+def main():
+    t0 = time.time()
+    shapes = RouteShapes(GTFS_DIR)
+    tracker = Tracker(Schedule(shapes))
+    log(f"loaded {len(shapes.shapes)} route shapes in {time.time() - t0:.1f}s")
+    conn = connect_db()
+    kafka = consumer()
+    last_flush = last_rollup = time.time()
+    last_retention = 0.0
+    seen = {}
+    while True:
+        for records in kafka.poll(timeout_ms=1000, max_records=5000).values():
+            for r in records:
+                v = r.value
+                if seen.get(v.get("id")) == v.get("timestamp"):
+                    continue
+                seen[v.get("id")] = v.get("timestamp")
+                tracker.fix(v)
+        now = time.time()
+        if tracker.pending and now - last_flush >= FLUSH_EVERY_S:
+            with conn.cursor() as c:
+                psycopg2.extras.execute_values(c, "INSERT INTO stop_events VALUES %s ON CONFLICT DO NOTHING",
+                                               tracker.pending, page_size=1000)
+            tracker.pending.clear()
+            last_flush = now
+        if now - last_rollup >= ROLLUP_EVERY_S:
+            with conn.cursor() as c:
+                c.execute(ROLLUP)
+            log(f"rollup done; {tracker.counts['events']} events from {tracker.counts['fixes']} fixes so far")
+            last_rollup = now
+        if now - last_retention >= 86400:
+            with conn.cursor() as c:
+                c.execute(f"DELETE FROM stop_events WHERE observed_at < now() - interval '{RETENTION_DAYS} days'")
+                log(f"retention: deleted {c.rowcount} events older than {RETENTION_DAYS} days")
+            last_retention = now
+
+
+if __name__ == "__main__":
+    main()

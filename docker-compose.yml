@@ -104,6 +104,26 @@ services:
       - ./frontend/ssl:/etc/ssl/certs  # Mount the same SSL certs
 
 
+  stop-events:
+    # When each bus passes each stop: delay, headway, speed -> Postgres
+    # (stop_events, stats_route_hour). Replaces the Flink adherence logic for stats.
+    build: ./services/stop-events
+    restart: unless-stopped
+    <<: *default-logging
+    environment:
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+    volumes:
+      - ./services/stop-events/src:/app/src:ro
+      - ./services/stream-processor/src:/shared:ro   # route_shapes.py
+      - ./gtfs-routes:/gtfs:ro                         # route shapes
+      - ./analytics-static:/data:ro                    # schedule.sqlite
+    depends_on:
+      - db
+      - kafka
+    networks:
+      - db
+      - default
+
   data-server:
     build: ./data
     ports:

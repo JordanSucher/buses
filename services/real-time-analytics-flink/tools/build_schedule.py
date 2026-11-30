@@ -16,13 +16,18 @@ Writes, without touching the live data:
     /opt/flink/static-data/gtfs.new/<feed>/*.txt
         the rest of each feed (routes, trips, shapes, ...) for the route
         shapes/colors refresh.
+    /opt/flink/static-data/schedule.new.sqlite
+        trips, stop times (indexed by trip) and stops, for the stop-events
+        service that times each bus at each stop.
     /opt/flink/static-data/schedule.new.json  summary (feeds, dates, counts)
 ops/schedule/refresh_schedule.sh validates the result and swaps it in.
 """
+import csv
 import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import urllib.request
 import zipfile
@@ -37,6 +42,7 @@ FEEDS = ["gtfs_b", "gtfs_bx", "gtfs_m", "gtfs_q", "gtfs_si", "gtfs_busco"]
 URL = "https://rrgtfsfeeds.s3.amazonaws.com/{}.zip"
 BASE = "/opt/flink/static-data"
 OUT = os.path.join(BASE, "partitioned.new")
+SQLITE_OUT = os.path.join(BASE, "schedule.new.sqlite")
 GTFS_OUT = os.path.join(BASE, "gtfs.new")
 COLUMNS = ["trip_id", "stop_id", "stop_sequence", "arrival_time", "departure_time"]
 
@@ -50,6 +56,17 @@ def main():
         if os.path.exists(d):
             shutil.rmtree(d)
     os.makedirs(GTFS_OUT)
+
+    if os.path.exists(SQLITE_OUT):
+        os.remove(SQLITE_OUT)
+    db = sqlite3.connect(SQLITE_OUT)
+    db.executescript("""
+        PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+        CREATE TABLE trips (trip_id TEXT PRIMARY KEY, route_id TEXT, direction_id INTEGER, shape_id TEXT) WITHOUT ROWID;
+        CREATE TABLE stop_times (trip_id TEXT, stop_sequence INTEGER, stop_id TEXT, arrival_time TEXT,
+                                 PRIMARY KEY (trip_id, stop_sequence)) WITHOUT ROWID;
+        CREATE TABLE stops (stop_id TEXT PRIMARY KEY, lat REAL, lon REAL) WITHOUT ROWID;
+    """)
 
     tables, summary = [], {"built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "feeds": {}}
     for feed in FEEDS:
@@ -76,6 +93,17 @@ def main():
             ),
         )
         tables.append(t)
+
+        # Schedule lookup for the stop-events service.
+        rows = lambda name: csv.DictReader(io.TextIOWrapper(io.BytesIO(z.read(name)), encoding="utf-8-sig"))
+        db.executemany("INSERT OR REPLACE INTO trips VALUES (?,?,?,?)",
+                       ((r["trip_id"], r["route_id"], int(r.get("direction_id") or 0), r.get("shape_id")) for r in rows("trips.txt")))
+        db.executemany("INSERT OR REPLACE INTO stops VALUES (?,?,?)",
+                       ((r["stop_id"], float(r["stop_lat"]), float(r["stop_lon"])) for r in rows("stops.txt")))
+        cols = t.to_pydict()
+        db.executemany("INSERT OR REPLACE INTO stop_times VALUES (?,?,?,?)",
+                       zip(cols["trip_id"], map(int, cols["stop_sequence"]), cols["stop_id"], cols["arrival_time"]))
+        db.commit()
 
         cal = z.read("calendar.txt").decode().splitlines() if "calendar.txt" in z.namelist() else []
         dates = [line.split(",") for line in cal[1:]]
@@ -106,6 +134,7 @@ def main():
         max_open_files=1024,
         existing_data_behavior="error",
     )
+    db.close()
     summary["rows"] = table.num_rows
     summary["stops"] = pc.count_distinct(table.column("stop_id")).as_py()
     summary["trips"] = pc.count_distinct(table.column("trip_id")).as_py()

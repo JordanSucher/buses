@@ -29,10 +29,18 @@ chmod 700 "$STAGE"
 
 log "Dumping Postgres"
 cd "$APP"
-docker compose exec -T db pg_dumpall -U postgres | gzip -6 > "$STAGE/postgres.sql.gz.tmp"
-# A truncated dump still gunzips partway; require the end-of-dump marker.
-gunzip -c "$STAGE/postgres.sql.gz.tmp" | tail -c 2000 | grep -q "PostgreSQL database cluster dump complete" \
-    || { log "pg_dumpall output incomplete"; exit 1; }
+# Roles, then each database (with CREATE DATABASE). Raw stop_events (~3M rows
+# a day, kept 7 days) are left out: the hourly stats built from them
+# (stats_route_hour) are kept, and the raw events rebuild from the live feed.
+{
+    docker compose exec -T db pg_dumpall -U postgres --globals-only
+    for dbname in postgres grafana metabase; do
+        docker compose exec -T db pg_dump -U postgres --create --exclude-table-data=stop_events "$dbname"
+    done
+} | gzip -6 > "$STAGE/postgres.sql.gz.tmp"
+# A truncated dump still gunzips partway; require every end-of-dump marker.
+markers=$(gunzip -c "$STAGE/postgres.sql.gz.tmp" | grep -c -E "PostgreSQL database (cluster )?dump complete" || true)
+[ "$markers" -eq 4 ] || { log "Postgres dump incomplete ($markers of 4 parts)"; exit 1; }
 mv "$STAGE/postgres.sql.gz.tmp" "$STAGE/postgres.sql.gz"
 
 # Create the repository on first run.

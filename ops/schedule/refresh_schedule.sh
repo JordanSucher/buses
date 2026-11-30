@@ -64,6 +64,8 @@ rm -rf "$STATIC/partitioned.prev" "$STATIC/gtfs.prev"
 mv "$STATIC/partitioned" "$STATIC/partitioned.prev"
 mv "$STATIC/partitioned.new" "$STATIC/partitioned"
 mv "$STATIC/schedule.new.json" "$STATIC/schedule.json"
+[ -f "$STATIC/schedule.sqlite" ] && mv "$STATIC/schedule.sqlite" "$STATIC/schedule.prev.sqlite"
+mv "$STATIC/schedule.new.sqlite" "$STATIC/schedule.sqlite"
 
 # Route colors/shapes for the map come from the same feeds. Best effort: if
 # this fails, keep the previous map data and still restart the job below.
@@ -94,6 +96,7 @@ fi
 jid=$(curl -s localhost:8081/jobs/overview | python3 -c 'import sys,json; print(next((j["jid"] for j in json.load(sys.stdin)["jobs"] if j["name"].endswith("schedule_adherence") and j["state"]=="RUNNING"), ""))')
 [ -n "$jid" ] && curl -s -X PATCH "localhost:8081/jobs/$jid?mode=cancel" >/dev/null && log "Cancelled schedule_adherence ($jid)"
 docker compose restart flink-gtfs-processor >/dev/null
-# The WebSocket server loads route shapes (gtfs-routes/) at startup.
-docker compose restart websocket-server >/dev/null
+# The WebSocket server loads route shapes (gtfs-routes/) at startup, and the
+# stop-events service the schedule lookup (schedule.sqlite).
+docker compose restart websocket-server stop-events >/dev/null
 log "Schedule refreshed (${pct}% of live trips matched); schedule_adherence resubmitted."

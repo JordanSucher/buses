@@ -36,6 +36,9 @@ has '^docker-compose\.yml$'                                && compose_up=1 || co
 has '^frontend/'                                           && build+=(frontend)
 has '^data/'                                               && build+=(data-server)
 has '^services/analytics-api/'                             && build+=(analytics-api)
+# stop-events mounts its code; rebuild only for deps.
+has '^services/stop-events/(Dockerfile|requirements)'      && build+=(stop-events)
+has '^services/stop-events/src/'                           && restart+=(stop-events)
 # websocket-server and gtfs-consumer mount their code; rebuild only for deps.
 has '^services/stream-processor/(Dockerfile|requirements)' && build+=(websocket-server)
 has '^services/stream-processor/src/'                      && restart+=(websocket-server)

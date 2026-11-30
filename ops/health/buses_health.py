@@ -135,6 +135,21 @@ def check_backup():
     return age_h <= BACKUP_MAX_AGE_H, f"last backup {age_h:.0f}h ago (snapshot {last.get('snapshot')})"
 
 
+def check_stop_events():
+    """Stop events feed the /stats page; alert if they stop arriving or the
+    hourly roll-up stalls."""
+    out = subprocess.run(
+        ["docker", "compose", "exec", "-T", "db", "psql", "-U", "postgres", "-Atc",
+         "SELECT (SELECT count(*) FROM stop_events WHERE observed_at > now() - interval '15 minutes'), "
+         "(SELECT extract(epoch FROM (now() AT TIME ZONE 'America/New_York') - max(hour_local)) / 3600 "
+         " FROM stats_route_hour)"],
+        cwd=COMPOSE_DIR, capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+    recent, lag_h = out.split("|")
+    recent, lag_h = int(recent), float(lag_h or 99)
+    ok = recent > 0 and lag_h < 2
+    return ok, f"{recent:,} stop arrivals in 15 min; latest hourly stats {lag_h:.1f} h old"
+
+
 def check_route_lines():
     """The map draws route lines from a Mapbox tileset that the weekly schedule
     refresh re-uploads. Alert if it lags the installed schedule (it once went
@@ -188,6 +203,7 @@ CHECKS = {
     "pipeline_output": check_pipeline_output,
     "schedule_current": check_schedule_current,
     "route_lines": check_route_lines,
+    "stop_events": check_stop_events,
     "live_bus_state": check_websocket_state,
     "containers": check_containers,
     "tls_cert": check_cert,
