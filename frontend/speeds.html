@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NYC Bus Speeds by Block</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<script src="./config.js"></script>
+<link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css">
+<script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js"></script>
+<style>
+  :root {
+    --page: #f4f4f2; --surface-1: #fcfcfb; --border: #e2e1dc; --hover: #f0efeb;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #7a7975; --accent: #2a78d6;
+    /* slowest -> fastest; one hue, validated as an ordinal ramp on light surfaces */
+    --s0: #652007; --s1: #9c3710; --s2: #c9531b; --s3: #e2752f; --s4: #ee9a5c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--page); color: var(--text-primary);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  #map { position: absolute; inset: 0; }
+  .panel { position: absolute; top: 12px; left: 12px; bottom: 12px; width: 340px; z-index: 2;
+    display: flex; flex-direction: column; gap: 12px; pointer-events: none; }
+  .card { pointer-events: auto; background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 16px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+  h1 { font-size: 18px; margin: 0 0 2px; font-weight: 650; }
+  h2 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+  .sub { color: var(--text-secondary); margin: 0; font-size: 13px; }
+  .sub a { color: var(--accent); text-decoration: none; }
+  .controls { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  select { font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--surface-1); color: var(--text-primary); }
+  .seg { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg button { flex: 1; border: 0; background: none; color: var(--text-secondary); padding: 6px 4px;
+    font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button[aria-pressed="true"] { background: var(--hover); color: var(--text-primary); font-weight: 600; }
+  .legend { display: flex; gap: 2px; margin-top: 10px; }
+  .legend div { flex: 1; font-size: 12px; color: var(--text-secondary); text-align: center; }
+  .legend i { display: block; height: 6px; border-radius: 3px; margin-bottom: 3px; }
+  .list { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .list ol { list-style: none; margin: 0; padding: 0; overflow-y: auto; }
+  .list li { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: center;
+    padding: 7px 4px; border-top: 1px solid var(--border); cursor: pointer; }
+  .list li:hover, .list li:focus { background: var(--hover); outline: none; }
+  .list li i { width: 10px; height: 10px; border-radius: 3px; }
+  .list .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list .meta { font-size: 12px; color: var(--text-muted); }
+  .list .mph { font-weight: 650; font-variant-numeric: tabular-nums; text-align: right; }
+  .note { font-size: 12px; color: var(--text-muted); margin: 8px 0 0; }
+  .mapboxgl-popup-content { font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    padding: 10px 12px; border-radius: 10px; }
+  .tip b { font-size: 14px; }
+  .tip .muted { color: var(--text-muted); }
+  @media (max-width: 700px) {
+    .panel { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 48%; }
+    .list { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="map" role="region" aria-label="Map of bus speeds by block"></div>
+<div class="panel">
+  <section class="card">
+    <h1>Bus speeds by block</h1>
+    <p class="sub" id="subtitle">Loading…</p>
+    <p class="sub"><a href="/stats">Route stats</a> · <a href="/">Live map</a></p>
+    <div class="controls">
+      <select id="week" aria-label="Week"></select>
+      <div class="seg" role="group" aria-label="Days" id="days">
+        <button data-day="weekday" aria-pressed="true">Weekdays</button>
+        <button data-day="weekend">Weekends</button>
+      </div>
+      <div class="seg" role="group" aria-label="Time of day" id="periods"></div>
+    </div>
+    <div class="legend" id="legend"></div>
+    <p class="note">Median speed from stop to stop, including time at stops and lights. Blocks with fewer than 5 timed buses are hidden.</p>
+  </section>
+  <section class="card list">
+    <h2>Slowest blocks <span class="sub" id="listnote"></span></h2>
+    <ol id="slowest" aria-label="Slowest blocks"></ol>
+  </section>
+</div>
+<script>
+const BINS = [  // mph upper bounds, slowest first
+  { max: 4, label: "< 4", color: "--s0", width: 4.5 },
+  { max: 6, label: "4–6", color: "--s1", width: 3.5 },
+  { max: 8, label: "6–8", color: "--s2", width: 2.5 },
+  { max: 11, label: "8–11", color: "--s3", width: 2 },
+  { max: Infinity, label: "11+ mph", color: "--s4", width: 1.5 },
+];
+const SHORT = ["Overnight", "AM peak", "Midday", "PM peak", "Evening"];
+const MIN_PASSES = 5;
+const css = getComputedStyle(document.documentElement);
+const color = (v) => css.getPropertyValue(v).trim();
+const binOf = (mph) => BINS.findIndex((b) => mph < b.max);
+const state = { week: null, day: "weekday", period: 1, rows: new Map() };
+const names = new Map();
+let geo = null;
+
+document.getElementById("legend").innerHTML = BINS.map((b) =>
+  `<div><i style="background:${color(b.color)}"></i>${b.label}</div>`).join("");
+
+mapboxgl.accessToken = window.MAPBOX_TOKEN;
+const map = new mapboxgl.Map({
+  container: "map", style: "mapbox://styles/mapbox/light-v11",
+  center: [-73.94, 40.70], zoom: 10.6, minZoom: 9, attributionControl: true,
+});
+map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), "top-right");
+const popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false, offset: 8, maxWidth: "280px" });
+
+const mph = (r) => (r.length_m / r.median_s) * 2.23694;
+const fmtTime = (s) => (s < 90 ? `${s} s` : `${(s / 60).toFixed(1)} min`);
+const stopName = (id) => names.get(id) || id;
+
+async function init() {
+  const [weeks, blocks, stops] = await Promise.all([
+    fetch("/api/speeds/weeks").then((r) => r.json()),
+    fetch("/api/speeds/blocks.geojson").then((r) => r.json()),
+    fetch("/api/live/stops.geojson").then((r) => r.json()),
+  ]);
+  stops.features.forEach((f) => names.set(f.properties.id, f.properties.name));
+  geo = blocks;
+  const sel = document.getElementById("week");
+  sel.innerHTML = weeks.weeks.map((w) =>
+    `<option value="${w.week}">Week of ${new Date(w.week + "T12:00").toLocaleDateString("en-US",
+      { month: "short", day: "numeric", year: "numeric" })}</option>`).join("");
+  if (!weeks.weeks.length) {
+    document.getElementById("subtitle").textContent = "No data yet: the first weekly figures appear within 6 hours.";
+    return;
+  }
+  state.week = weeks.weeks[0].week;
+  sel.onchange = () => { state.week = sel.value; load(); };
+  const per = document.getElementById("periods");
+  per.innerHTML = SHORT.map((p, i) =>
+    `<button data-period="${i}" title="${weeks.periods[i]}" aria-pressed="${i === state.period}">${p}</button>`).join("");
+  per.onclick = (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    state.period = +b.dataset.period;
+    per.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === b));
+    load();
+  };
+  const days = document.getElementById("days");
+  days.onclick = (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    state.day = b.dataset.day;
+    days.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === b));
+    load();
+  };
+  map.on("load", () => { addLayers(); load(); });
+  if (map.loaded()) { addLayers(); load(); }
+}
+
+let layersAdded = false;
+function addLayers() {
+  if (layersAdded || !geo) return;
+  layersAdded = true;
+  map.addSource("blocks", { type: "geojson", data: geo });
+  const byBin = (prop, values) => ["match", ["feature-state", "bin"], ...values.flatMap((v, i) => [i, v]), prop];
+  map.addLayer({
+    id: "blocks", type: "line", source: "blocks",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: {
+      "line-color": byBin("rgba(0,0,0,0)", BINS.map((b) => color(b.color))),
+      "line-width": ["interpolate", ["linear"], ["zoom"],
+        10, byBin(0, BINS.map((b) => b.width * 0.6)), 14, byBin(0, BINS.map((b) => b.width * 1.8))],
+      "line-opacity": ["case", ["boolean", ["feature-state", "hover"], false], 1, 0.9],
+    },
+  });
+  // Wider invisible copy so thin lines are easy to hover
+  map.addLayer({ id: "blocks-hit", type: "line", source: "blocks",
+    paint: { "line-width": 12, "line-color": "#000", "line-opacity": 0 } });
+  let hovered = null;
+  map.on("mousemove", "blocks-hit", (e) => {
+    const f = e.features.find((x) => state.rows.has(x.id));
+    if (!f) return clearHover();
+    if (hovered !== f.id) {
+      if (hovered !== null) map.setFeatureState({ source: "blocks", id: hovered }, { hover: false });
+      hovered = f.id; map.setFeatureState({ source: "blocks", id: hovered }, { hover: true });
+    }
+    map.getCanvas().style.cursor = "pointer";
+    popup.setLngLat(e.lngLat).setHTML(tipHtml(f.properties, state.rows.get(f.id))).addTo(map);
+  });
+  const clearHover = () => {
+    if (hovered !== null) map.setFeatureState({ source: "blocks", id: hovered }, { hover: false });
+    hovered = null; map.getCanvas().style.cursor = ""; popup.remove();
+  };
+  map.on("mouseleave", "blocks-hit", clearHover);
+}
+
+function tipHtml(p, r) {
+  return `<div class="tip"><b>${mph(r).toFixed(1)} mph</b> <span class="muted">median</span><br>
+    ${stopName(p.f)} → ${stopName(p.t)}<br>
+    <span class="muted">${Math.round(r.length_m)} m · typical ${fmtTime(r.median_s)}, slow buses ${fmtTime(r.p90_s)}<br>
+    ${r.passes} buses timed · ${r.routes.split(" ").join(", ")}</span></div>`;
+}
+
+async function load() {
+  if (!state.week || !layersAdded) return;
+  const q = `week=${state.week}&day=${state.day}&period=${state.period}`;
+  const d = await fetch(`/api/speeds/data?${q}`).then((r) => r.json());
+  for (const id of state.rows.keys()) map.removeFeatureState({ source: "blocks", id }, "bin");
+  state.rows = new Map();
+  for (const a of d.rows) {
+    const r = Object.fromEntries(d.columns.map((c, i) => [c, a[i]]));
+    if (r.passes < MIN_PASSES || r.median_s <= 0) continue;
+    state.rows.set(r.id, r);
+    map.setFeatureState({ source: "blocks", id: r.id }, { bin: binOf(mph(r)) });
+  }
+  const all = [...state.rows.values()];
+  const passes = all.reduce((s, r) => s + r.passes, 0);
+  const totalM = all.reduce((s, r) => s + r.length_m * r.passes, 0);
+  const totalS = all.reduce((s, r) => s + r.median_s * r.passes, 0);
+  document.getElementById("subtitle").textContent = all.length
+    ? `${all.length.toLocaleString()} blocks · ${passes.toLocaleString()} buses timed · average ${(totalM / totalS * 2.23694).toFixed(1)} mph`
+    : "No blocks with enough buses for this selection yet.";
+  renderSlowest(all);
+}
+
+function renderSlowest(all) {
+  // Blocks of at least 100 m, so a stop placed a few metres off the route doesn't top the list
+  const slow = all.filter((r) => r.length_m >= 100 && r.passes >= 10).sort((a, b) => mph(a) - mph(b)).slice(0, 25);
+  document.getElementById("listnote").textContent = slow.length ? "· 100 m+, 10+ buses" : "";
+  const byId = new Map(geo.features.map((f) => [f.id, f]));
+  const ol = document.getElementById("slowest");
+  ol.innerHTML = slow.map((r) => {
+    const f = byId.get(r.id);
+    return `<li tabindex="0" data-id="${r.id}"><i style="background:${color(BINS[binOf(mph(r))].color)}"></i>
+      <div><div class="name">${stopName(f.properties.f)} → ${stopName(f.properties.t)}</div>
+      <div class="meta">${r.routes.split(" ").join(", ")} · ${Math.round(r.length_m)} m</div></div>
+      <div class="mph">${mph(r).toFixed(1)}</div></li>`;
+  }).join("") || `<li style="cursor:default"><span></span><div class="meta">Not enough data yet.</div></li>`;
+  ol.onclick = ol.onkeydown = (e) => {
+    if (e.type === "keydown" && e.key !== "Enter") return;
+    const li = e.target.closest("li[data-id]"); if (!li) return;
+    const f = byId.get(+li.dataset.id), c = f.geometry.coordinates;
+    const b = c.reduce((bb, p) => bb.extend(p), new mapboxgl.LngLatBounds(c[0], c[0]));
+    map.fitBounds(b, { maxZoom: 16.5, padding: { top: 80, bottom: 80, left: window.innerWidth > 700 ? 400 : 40, right: 80 } });
+    const mid = c[Math.floor(c.length / 2)];
+    popup.setLngLat(mid).setHTML(tipHtml(f.properties, state.rows.get(f.id))).addTo(map);
+  };
+}
+
+init().catch((e) => { document.getElementById("subtitle").textContent = "Couldn't load: " + e.message; });
+</script>
+</body>
+</html>

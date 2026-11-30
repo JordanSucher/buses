@@ -12,8 +12,9 @@ along the route. Each event carries:
   headway      gap behind the previous bus at that stop on that route and
                direction, and the scheduled gap between those two trips
   segment      distance and time since this trip's previous stop (for speed)
-Events go to Postgres (stop_events, 7 days); hourly per-route stats go to
-stats_route_hour (kept). Definitions follow MTA's bus metrics:
+Events go to Postgres (stop_events, 9 days); hourly per-route stats go to
+stats_route_hour (kept), and weekly speeds on every block between two stops to
+stats_segment_week (kept; the speed map at /speeds). Definitions follow MTA's bus metrics:
   on time        1 min early to 5 min late
   wait OK        gap <= scheduled gap + 3 min (weekday peaks) / + 5 min
   bunched        gap < 25% of the scheduled gap
@@ -54,7 +55,9 @@ TYPICAL_SPEED = 4.0       # m/s (~9 mph, the city median including stops)
 PREDICT_HORIZON_S = 3600  # predict arrivals up to an hour ahead
 STALE_FIX_S = 300         # no prediction for a bus not heard from in 5 min
 ROLLUP_EVERY_S = 300
-RETENTION_DAYS = 7
+RETENTION_DAYS = 9        # > 7 so last week is still whole when it is finalized on Monday
+SEGMENT_ROLLUP_EVERY_S = 6 * 3600
+PERIODS = [(0, 6), (6, 10), (10, 15), (15, 19), (19, 24)]   # local hours; see stats_segment_week
 HEADWAY_COVERAGE_S = 3600 # record a gap only with >= 1 h of arrival history behind it:
                           # otherwise only short gaps can be seen and bunching reads
                           # far too high (49% in the first hour of a fresh start)
@@ -80,6 +83,36 @@ CREATE TABLE IF NOT EXISTS stop_events (
     PRIMARY KEY (service_date, trip_id, stop_sequence)
 );
 CREATE INDEX IF NOT EXISTS stop_events_observed_at ON stop_events (observed_at);
+ALTER TABLE stop_events ADD COLUMN IF NOT EXISTS prev_stop_id text;   -- this trip's previous stop
+
+-- One row per block (pair of consecutive stops, shared by every route that runs
+-- along it), with where it lies on a route shape so the map can draw it.
+CREATE TABLE IF NOT EXISTS segments (
+    id          serial PRIMARY KEY,
+    from_stop   text NOT NULL,
+    to_stop     text NOT NULL,
+    shape_id    text NOT NULL,
+    s_from      real NOT NULL,
+    s_to        real NOT NULL,
+    UNIQUE (from_stop, to_stop)
+);
+
+-- Weekly speed on every block, by weekday/weekend and time of day (period:
+-- 0 overnight 0-6, 1 AM peak 6-10, 2 midday 10-15, 3 PM peak 15-19, 4 evening
+-- 19-24, New York time). Kept indefinitely, for before/after comparisons.
+CREATE TABLE IF NOT EXISTS stats_segment_week (
+    week_start  date     NOT NULL,             -- Monday, New York time
+    day_type    text     NOT NULL,             -- weekday | weekend
+    period      smallint NOT NULL,
+    from_stop   text     NOT NULL,
+    to_stop     text     NOT NULL,
+    routes      text[]   NOT NULL,
+    trips       int      NOT NULL,             -- bus passes timed
+    dist_m      real     NOT NULL,             -- median block length along the route
+    time_med_s  real     NOT NULL,             -- median time from stop to stop
+    time_p90_s  real     NOT NULL,             -- slow end (1 in 10 buses takes longer)
+    PRIMARY KEY (week_start, day_type, period, from_stop, to_stop)
+);
 
 CREATE TABLE IF NOT EXISTS stats_route_hour (
     hour_local      timestamp NOT NULL,        -- hour in New York local time
@@ -138,6 +171,32 @@ ON CONFLICT (hour_local, route_id, direction_id) DO UPDATE SET
     headways = EXCLUDED.headways, wait_ok_pct = EXCLUDED.wait_ok_pct,
     bunched_pct = EXCLUDED.bunched_pct, dist_m = EXCLUDED.dist_m,
     time_s = EXCLUDED.time_s, speed_kmh = EXCLUDED.speed_kmh;
+"""
+
+
+# Rebuild one week of stats_segment_week from raw events (%(week)s: its Monday).
+SEGMENT_ROLLUP = """
+DELETE FROM stats_segment_week WHERE week_start = %(week)s;
+INSERT INTO stats_segment_week
+SELECT %(week)s, day_type, period, prev_stop_id, stop_id, array_agg(DISTINCT route_id ORDER BY route_id),
+       count(*),
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY seg_dist_m),
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY seg_time_s),
+       percentile_cont(0.9) WITHIN GROUP (ORDER BY seg_time_s)
+FROM (
+    SELECT e.*, local,
+        CASE WHEN extract(isodow FROM local) >= 6 THEN 'weekend' ELSE 'weekday' END AS day_type,
+        CASE WHEN extract(hour FROM local) < 6 THEN 0 WHEN extract(hour FROM local) < 10 THEN 1
+             WHEN extract(hour FROM local) < 15 THEN 2 WHEN extract(hour FROM local) < 19 THEN 3
+             ELSE 4 END AS period
+    FROM stop_events e, LATERAL (SELECT e.observed_at AT TIME ZONE 'America/New_York' AS local) l
+    WHERE e.observed_at >= (%(week)s::timestamp AT TIME ZONE 'America/New_York')
+      AND e.observed_at <  ((%(week)s::timestamp + interval '7 days') AT TIME ZONE 'America/New_York')
+      AND e.prev_stop_id IS NOT NULL AND NOT e.suspect
+      AND e.seg_time_s > 0 AND e.seg_time_s < 1800 AND e.seg_dist_m > 0
+      AND 3.6 * e.seg_dist_m / e.seg_time_s < 80
+) x
+GROUP BY day_type, period, prev_stop_id, stop_id;
 """
 
 
@@ -228,9 +287,11 @@ def best_service_date(observed, sched_s):
 class Tracker:
     def __init__(self, schedule):
         self.schedule = schedule
-        self.bus = {}            # vehicle -> {trip, ts, s, next, last_stop: (s, t)}
+        self.bus = {}            # vehicle -> {trip, ts, s, next, last_stop: (s, t, stop_id)}
         self.last_at_stop = {}   # (route, dir, stop) -> (t, trip, sched)
         self.pending = []
+        self.known_segments = set()   # (from_stop, to_stop) already in the segments table
+        self.new_segments = []
         self.counts = {"fixes": 0, "events": 0}
         self.history_start = time.time()   # earliest arrival history we have
 
@@ -363,24 +424,86 @@ class Tracker:
             self.last_at_stop[key] = (t_arr, trip_id, sched)
 
         st = self.bus[vid]
-        seg_d = seg_t = None
+        seg_d = seg_t = prev_stop = None
         if st["last_stop"]:
-            seg_d, seg_t = stop_s - st["last_stop"][0], t_arr - st["last_stop"][1]
-        st["last_stop"] = (stop_s, t_arr)
+            prev_s, prev_t, prev_stop = st["last_stop"]
+            seg_d, seg_t = stop_s - prev_s, t_arr - prev_t
+            if (prev_stop, stop_id) not in self.known_segments and seg_d > 0:
+                self.known_segments.add((prev_stop, stop_id))
+                self.new_segments.append((prev_stop, stop_id, info["shape_id"], prev_s, stop_s))
+        st["last_stop"] = (stop_s, t_arr, stop_id)
 
         if not is_origin and not suspect:
             st["delay"] = delay
         self.pending.append((service_date, trip_id, seq, info["route"], info["dir"], stop_id, vid,
-                             observed, sched, delay, is_origin, suspect, headway, sched_headway, seg_d, seg_t))
+                             observed, sched, delay, is_origin, suspect, headway, sched_headway, seg_d, seg_t,
+                             prev_stop))
         self.counts["events"] += 1
 
 
 LOCK = threading.Lock()   # the API reads tracker state the main loop updates
 
 
+class Speeds:
+    """Block speeds for the speed map (/speeds), read from Postgres."""
+    _geo = (0.0, None)          # (built at, GeoJSON bytes)
+
+    @staticmethod
+    def query(sql, args=()):
+        conn = psycopg2.connect(DATABASE_URL)
+        try:
+            with conn.cursor() as c:
+                c.execute(sql, args)
+                return c.fetchall()
+        finally:
+            conn.close()
+
+    @classmethod
+    def weeks(cls):
+        rows = cls.query("SELECT week_start, count(DISTINCT (from_stop, to_stop)), sum(trips) "
+                         "FROM stats_segment_week GROUP BY 1 ORDER BY 1 DESC")
+        return {"weeks": [{"week": w.isoformat(), "blocks": b, "passes": int(n)} for w, b, n in rows],
+                "periods": ["Overnight (12-6 am)", "AM peak (6-10 am)", "Midday (10 am-3 pm)",
+                            "PM peak (3-7 pm)", "Evening (7 pm-12 am)"]}
+
+    @classmethod
+    def geometry(cls, shapes):
+        """Every known block as a line along its route shape (cached 1 h)."""
+        built, body = cls._geo
+        if body is None or time.time() - built > 3600:
+            feats = []
+            for sid, f, t, shape_id, s0, s1 in cls.query(
+                    "SELECT id, from_stop, to_stop, shape_id, s_from, s_to FROM segments"):
+                shape = shapes.get(shape_id)
+                if shape is None:
+                    continue
+                pts, _ = shape.segment(s0, s1)
+                if len(pts) < 2:
+                    continue
+                feats.append({"type": "Feature", "id": sid,
+                              "geometry": {"type": "LineString", "coordinates": [[lon, lat] for lat, lon in pts]},
+                              "properties": {"f": f, "t": t}})
+            body = json.dumps({"type": "FeatureCollection", "features": feats}, separators=(",", ":")).encode()
+            cls._geo = (time.time(), body)
+        return body
+
+    @classmethod
+    def data(cls, week, day_type, period):
+        rows = cls.query("""
+            SELECT s.id, w.trips, round(w.dist_m), round(w.time_med_s), round(w.time_p90_s),
+                   array_to_string(w.routes, ' ')
+            FROM stats_segment_week w JOIN segments s USING (from_stop, to_stop)
+            WHERE w.week_start = %s AND w.day_type = %s AND w.period = %s""", (week, day_type, period))
+        return {"week": week, "day": day_type, "period": period,
+                "columns": ["id", "passes", "length_m", "median_s", "p90_s", "routes"],
+                "rows": [list(r[:1]) + [int(x) for x in r[1:5]] + [r[5]] for r in rows]}
+
+
 class Api(BaseHTTPRequestHandler):
     """Live predictions for the map: /api/live/stops.geojson,
-    /api/live/stops/<stop_id>, /api/live/vehicles/<vehicle_id>."""
+    /api/live/stops/<stop_id>, /api/live/vehicles/<vehicle_id>.
+    Block speeds for /speeds: /api/speeds/weeks, /api/speeds/blocks.geojson,
+    /api/speeds/data?week=YYYY-MM-DD&day=weekday|weekend&period=0-4."""
     tracker = None
 
     def log_message(self, *args):
@@ -413,9 +536,47 @@ class Api(BaseHTTPRequestHandler):
                 if data is None:
                     return self.reply(404, b'{"error":"not tracked"}')
                 return self.reply(200, json.dumps(data).encode())
+            if path == "/api/speeds/weeks":
+                return self.reply(200, json.dumps(Speeds.weeks()).encode(), cache="public, max-age=600")
+            if path == "/api/speeds/blocks.geojson":
+                return self.reply(200, Speeds.geometry(t.schedule.shapes.shapes), cache="public, max-age=3600",
+                                  ctype="application/geo+json")
+            if path == "/api/speeds/data":
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                week, day, period = q.get("week", [""])[0], q.get("day", ["weekday"])[0], q.get("period", ["1"])[0]
+                if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", week) and day in ("weekday", "weekend")
+                        and period in "01234" and len(period) == 1):
+                    return self.reply(400, b'{"error":"week=YYYY-MM-DD&day=weekday|weekend&period=0-4"}')
+                return self.reply(200, json.dumps(Speeds.data(week, day, int(period))).encode(),
+                                  cache="public, max-age=600")
             self.reply(404, b'{"error":"not found"}')
         except Exception as e:
             self.reply(500, json.dumps({"error": f"{type(e).__name__}: {e}"}).encode())
+
+
+def segment_rollups():
+    """Every 6 h, rebuild this week's block speeds; on Mondays also finalize
+    last week (its raw events are still kept, RETENTION_DAYS > 7)."""
+    conn = None
+    while True:
+        try:
+            if conn is None:
+                conn = connect_db()
+                conn.autocommit = False
+            today = datetime.now(TZ).date()
+            monday = today - timedelta(days=today.weekday())
+            weeks = [monday] + ([monday - timedelta(days=7)] if today == monday else [])
+            for week in weeks:
+                t0 = time.time()
+                with conn:                                     # one transaction per week
+                    with conn.cursor() as c:
+                        c.execute(SEGMENT_ROLLUP, {"week": week})
+                        n = c.rowcount
+                log(f"block speeds for week of {week}: {n} rows in {time.time() - t0:.0f}s")
+        except Exception as e:
+            log(f"block speed rollup failed: {type(e).__name__}: {e}")
+            conn = None
+        time.sleep(SEGMENT_ROLLUP_EVERY_S)
 
 
 def connect_db():
@@ -450,6 +611,10 @@ def main():
     conn = connect_db()
     log(f"warm start: latest arrival at {tracker.warm_start(conn)} stops; gap history since "
         f"{datetime.fromtimestamp(tracker.history_start, TZ):%H:%M}")
+    with conn.cursor() as c:
+        c.execute("SELECT from_stop, to_stop FROM segments")
+        tracker.known_segments = set(c.fetchall())
+    threading.Thread(target=segment_rollups, daemon=True).start()
     Api.tracker = tracker
     threading.Thread(target=ThreadingHTTPServer(("0.0.0.0", API_PORT), Api).serve_forever, daemon=True).start()
     log(f"live predictions API on :{API_PORT}")
@@ -473,6 +638,12 @@ def main():
                 psycopg2.extras.execute_values(c, "INSERT INTO stop_events VALUES %s ON CONFLICT DO NOTHING",
                                                tracker.pending, page_size=1000)
             tracker.pending.clear()
+            if tracker.new_segments:
+                with conn.cursor() as c:
+                    psycopg2.extras.execute_values(
+                        c, "INSERT INTO segments (from_stop, to_stop, shape_id, s_from, s_to) VALUES %s "
+                           "ON CONFLICT DO NOTHING", tracker.new_segments)
+                tracker.new_segments.clear()
             last_flush = now
         if now - last_rollup >= ROLLUP_EVERY_S:
             with conn.cursor() as c:
